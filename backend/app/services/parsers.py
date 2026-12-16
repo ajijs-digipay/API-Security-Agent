@@ -5,25 +5,17 @@ from urllib.parse import urlparse
 import yaml
 
 
-DIGIPAY_MODULES: list[tuple[str, str, tuple[str, ...]]] = [
-    ("MOD-01", "User Onboarding", ("onboard", "register", "signup", "user", "profile", "otp", "auth", "login")),
-    ("MOD-02", "Top-up Wallet", ("topup", "top-up", "wallet", "recharge", "fund", "deposit")),
-    ("MOD-03", "Transfer", ("transfer", "p2p", "remit", "send")),
-    ("MOD-04", "Payout", ("payout", "withdraw", "disburse", "settlement", "bank")),
-    ("MOD-05", "Payment Request", ("payment-request", "payment_request", "invoice", "collect", "request-pay")),
-    ("MOD-06", "Transaction Status & History", ("transaction", "txn", "history", "ledger", "statement", "status")),
-    ("MOD-07", "KYC", ("kyc", "document", "identity", "pan", "aadhaar", "passport", "verify")),
-]
-
 DESTRUCTIVE_KEYWORDS = ("delete", "purge", "terminate", "payout/execute", "transfer/confirm", "settlement/commit")
 
 
-def infer_digipay_module(folder_name: str, api_name: str, path: str) -> tuple[str, str]:
-    haystack = f"{folder_name} {api_name} {path}".lower()
-    for mod_id, mod_name, keywords in DIGIPAY_MODULES:
-        if any(kw in haystack for kw in keywords):
-            return mod_id, mod_name
-    return "MOD-01", "User Onboarding"
+def infer_dynamic_module(folder_name: str) -> tuple[str, str]:
+    names = [part.strip() for part in str(folder_name or "").strip("/").split("/") if part.strip()]
+    if not names:
+        return "MOD-UNASSIGNED", "Unassigned"
+    module_name = names[-1]
+    stable = re.sub(r"[^A-Za-z0-9]+", "-", module_name).strip("-").upper() or "UNASSIGNED"
+    digest = __import__("hashlib").sha1(module_name.encode("utf-8")).hexdigest()[:8].upper()
+    return f"MOD-{stable[:12]}-{digest}", module_name
 
 
 def normalize_path_template(raw_url: str) -> str:
@@ -209,7 +201,7 @@ def parse_postman_collection(raw_bytes: bytes) -> dict[str, Any]:
                         "body_preview": str(ex.get("body", ""))[:400],
                     })
 
-            mod_id, mod_name = infer_digipay_module(folder_path, api_name, path_template)
+            mod_id, mod_name = infer_dynamic_module(folder_path)
             is_destructive = method == "DELETE" or any(kw in path_template.lower() for kw in DESTRUCTIVE_KEYWORDS)
 
             endpoints.append({
@@ -372,7 +364,7 @@ def parse_openapi_spec(raw_bytes: bytes, filename: str = "openapi.yaml") -> dict
                         auth_type = scheme_names[0]
 
             path_template = normalize_path_template(path)
-            mod_id, mod_name = infer_digipay_module(folder_name, api_name, path_template)
+            mod_id, mod_name = infer_dynamic_module(folder_name if folder_name != "API Spec" else "")
             is_destructive = method == "DELETE" or any(kw in path_template.lower() for kw in DESTRUCTIVE_KEYWORDS)
 
             endpoints.append({

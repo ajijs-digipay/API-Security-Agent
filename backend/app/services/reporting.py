@@ -2,6 +2,7 @@ import csv
 import html
 import io
 import json
+import zipfile
 from datetime import datetime, timezone
 from typing import Any
 from openpyxl import Workbook
@@ -226,6 +227,333 @@ def export_excel_report(payload: dict[str, Any]) -> bytes:
 
     buf = io.BytesIO()
     wb.save(buf)
+    return buf.getvalue()
+
+
+def export_findings_csv(findings: list[VulnerabilityFinding]) -> bytes:
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "Finding ID", "Scan ID", "Collection", "Collection Version", "Module", "API Name",
+        "Endpoint", "Method", "Test Case ID", "Title", "Severity", "OWASP Category",
+        "Validation", "Lifecycle", "Description", "Evidence", "Remediation",
+    ])
+    for finding in findings:
+        ep = finding.endpoint
+        writer.writerow([
+            finding.vuln_code, finding.scan_id, finding.collection_name,
+            finding.collection_version_id, finding.module_id, finding.api_name,
+            finding.api_endpoint, finding.http_method, finding.test_case_id or "",
+            finding.title, finding.severity, finding.security_category,
+            finding.validation_status, finding.lifecycle_status, finding.description,
+            json.dumps(finding.evidence), finding.recommended_remediation,
+        ])
+    return output.getvalue().encode("utf-8")
+
+
+def export_findings_excel(findings: list[VulnerabilityFinding]) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Vulnerability Findings"
+    headers = [
+        "Finding ID", "Scan ID", "Collection", "Collection Version", "Module", "API Name",
+        "Endpoint", "Method", "Test Case ID", "Title", "Severity", "OWASP Category",
+        "Validation", "Lifecycle", "Description", "Evidence", "Remediation",
+    ]
+    ws.append(headers)
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+    for finding in findings:
+        ws.append([
+            finding.vuln_code, finding.scan_id, finding.collection_name,
+            finding.collection_version_id, finding.module_id, finding.api_name,
+            finding.api_endpoint, finding.http_method, finding.test_case_id or "",
+            finding.title, finding.severity, finding.security_category,
+            finding.validation_status, finding.lifecycle_status, finding.description,
+            json.dumps(finding.evidence), finding.recommended_remediation,
+        ])
+    ws.auto_filter.ref = ws.dimensions
+    retests = wb.create_sheet("Retest History")
+    retests.append([
+        "Original Finding ID", "Retested By", "Previous Status", "Retest Result",
+        "Passed", "Evidence", "Remarks", "Retest Date",
+    ])
+    for finding in findings:
+        for history in finding.retests:
+            retests.append([
+                finding.vuln_code, history.retested_by, history.previous_status,
+                history.new_status, str(history.passed),
+                json.dumps(history.new_evidence),
+                history.comparison_summary, history.created_at.isoformat(),
+            ])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def export_findings_pdf(findings: list[VulnerabilityFinding]) -> bytes:
+    lines = ["DigiPay API Security Agent - Vulnerability Findings"]
+    for finding in findings:
+        lines.extend([
+            f"{finding.vuln_code} | {finding.severity} | {finding.collection_name}",
+            f"{finding.http_method} {finding.api_endpoint} | Scan: {finding.scan_id}",
+            f"{finding.title}",
+            f"Evidence: {json.dumps(finding.evidence, default=str)[:500]}",
+            f"Remediation: {finding.recommended_remediation}",
+            f"Validation: {finding.validation_status} | Lifecycle: {finding.lifecycle_status}",
+            "",
+        ])
+    escaped = [line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")[:180] for line in lines]
+    stream = "BT\n/F1 9 Tf\n50 790 Td\n"
+    for index, line in enumerate(escaped):
+        stream += f"{'0 -12 Td' if index else ''}\n({line}) Tj\n"
+    stream += "\nET"
+    stream_bytes = stream.encode("latin-1", "replace")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(stream_bytes)).encode("ascii") + b" >>\nstream\n" + stream_bytes + b"\nendstream",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode("ascii") + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode("ascii"))
+    return bytes(pdf)
+
+
+def export_test_cases_csv(test_cases: list[SecurityTestCase]) -> bytes:
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([
+        "TC ID", "Collection", "Module", "API Name", "Method", "Security Category",
+        "Scenario", "Preconditions", "Test Steps", "Test Data", "Expected Result",
+        "Severity", "Status", "Verification", "Verified By", "Verification Date",
+        "Verification Method", "Verification Remarks", "AI Confidence",
+    ])
+    for tc in test_cases:
+        ep = tc.endpoint
+        imp = ep.collection_import
+        writer.writerow([
+            tc.test_case_code,
+            imp.source_name,
+            ep.module_name,
+            tc.api_name,
+            ep.method,
+            tc.security_category,
+            tc.test_scenario,
+            tc.preconditions,
+            " | ".join(tc.test_steps),
+            json.dumps(tc.required_test_data),
+            tc.expected_result,
+            tc.risk_level,
+            tc.execution_status,
+            tc.verification_status,
+            tc.verified_by or "",
+            tc.verified_at.isoformat() if tc.verified_at else "",
+            tc.verification_method,
+            tc.verification_remarks,
+            tc.ai_confidence if tc.ai_confidence is not None else "",
+        ])
+    return output.getvalue().encode("utf-8")
+
+
+def export_test_cases_excel(test_cases: list[SecurityTestCase]) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Security Test Cases"
+    headers = [
+        "TC ID", "Collection", "Module", "API Name", "Method", "Security Category",
+        "Scenario", "Preconditions", "Test Steps", "Test Data", "Expected Result",
+        "Severity", "Status", "Verification", "Verified By", "Verification Date",
+        "Verification Method", "Verification Remarks", "AI Confidence",
+    ]
+    ws.append(headers)
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True)
+    for cell in ws[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+    for tc in test_cases:
+        ep = tc.endpoint
+        ws.append([
+            tc.test_case_code, ep.collection_import.source_name, ep.module_name, tc.api_name, ep.method,
+            tc.security_category, tc.test_scenario, tc.preconditions, " | ".join(tc.test_steps),
+            json.dumps(tc.required_test_data), tc.expected_result, tc.risk_level, tc.execution_status,
+            tc.verification_status, tc.verified_by or "",
+            tc.verified_at.isoformat() if tc.verified_at else "", tc.verification_method,
+            tc.verification_remarks, tc.ai_confidence if tc.ai_confidence is not None else "",
+        ])
+    ws.auto_filter.ref = ws.dimensions
+    for column in ws.columns:
+        max_length = min(max(len(str(cell.value or "")) for cell in column), 60)
+        ws.column_dimensions[column[0].column_letter].width = max_length + 2
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def export_test_cases_pdf(test_cases: list[SecurityTestCase]) -> bytes:
+    lines = ["DigiPay API Security Agent - Security Test Cases"]
+    for tc in test_cases:
+        ep = tc.endpoint
+        lines.extend([
+            f"{tc.test_case_code} | {ep.collection_import.source_name} | {ep.module_name}",
+            f"{tc.api_name} - {ep.method} {ep.path_template}",
+            f"Category: {tc.security_category} | Severity: {tc.risk_level}",
+            f"Scenario: {tc.test_scenario}",
+            f"Expected: {tc.expected_result}",
+            f"Status: {tc.execution_status} | Verification: {tc.verification_status}",
+            f"Verified by: {tc.verified_by or 'Not verified'}",
+            "",
+        ])
+
+    escaped = []
+    for line in lines:
+        safe = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        escaped.append(safe[:180])
+    content_stream = "BT\n/F1 10 Tf\n50 790 Td\n"
+    for index, line in enumerate(escaped):
+        content_stream += f"0 -14 Td\n({line}) Tj\n" if index else f"({line}) Tj\n"
+    content_stream += "\nET"
+    stream = content_stream.encode("latin-1", "replace")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode("ascii") + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode("ascii")
+    )
+    return bytes(pdf)
+
+
+def export_scan_pdf(scan: Any, findings: list[Any], env: Any) -> bytes:
+    lines = [
+        "DigiPay API Security Agent - Security Scan Report",
+        f"Scan: {scan.scan_code}",
+        f"Project: {scan.project_name} | Release: {scan.release_version}",
+        f"Environment: {env.name} | Status: {scan.status}",
+        f"APIs Scanned: {len(scan.endpoint_ids)} | Checks: {scan.completed_checks}",
+        f"Findings: {len(findings)}",
+        "",
+        "Executive Summary",
+        "The result is not proof of an insecure application where no finding is detected.",
+        "",
+        "Detailed Findings",
+    ]
+    for finding in findings:
+        lines.extend([
+            f"{finding.vuln_code} | {finding.severity} | {finding.api_endpoint}",
+            f"Vulnerability: {finding.title}",
+            f"Evidence: {json.dumps(finding.evidence, default=str)[:800]}",
+            f"Recommendation: {finding.recommended_remediation}",
+            f"Validation: {finding.validation_status} | Retest: {finding.lifecycle_status}",
+            "",
+        ])
+    escaped = [
+        line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")[:180]
+        for line in lines
+    ]
+    stream = "BT\n/F1 9 Tf\n50 790 Td\n"
+    for index, line in enumerate(escaped):
+        stream += f"{'0 -12 Td' if index else ''}\n({line}) Tj\n"
+    stream += "\nET"
+    stream_bytes = stream.encode("latin-1", "replace")
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(stream_bytes)).encode("ascii") + b" >>\nstream\n" + stream_bytes + b"\nendstream",
+    ]
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for number, obj in enumerate(objects, 1):
+        offsets.append(len(pdf))
+        pdf.extend(f"{number} 0 obj\n".encode("ascii") + obj + b"\nendobj\n")
+    xref = len(pdf)
+    pdf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    pdf.extend(b"0000000000 65535 f \n")
+    for offset in offsets[1:]:
+        pdf.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode("ascii"))
+    return bytes(pdf)
+
+
+def export_scan_docx(scan: Any, findings: list[Any], env: Any) -> bytes:
+    paragraphs = [
+        "DigiPay API Security Agent - Security Scan Report",
+        f"Scan: {scan.scan_code}",
+        f"Project: {scan.project_name} | Release: {scan.release_version}",
+        f"Environment: {env.name}",
+        f"Status: {scan.status} | APIs Scanned: {len(scan.endpoint_ids)} | Checks: {scan.completed_checks}",
+        "Executive Summary",
+        "No finding should not be interpreted as proof that the API is secure.",
+        "Detailed Findings",
+    ]
+    for finding in findings:
+        paragraphs.extend([
+            f"{finding.vuln_code} - {finding.severity} - {finding.title}",
+            f"Endpoint: {finding.http_method} {finding.api_endpoint}",
+            f"Description: {finding.description}",
+            f"Evidence: {json.dumps(finding.evidence, default=str)[:1200]}",
+            f"Impact: {finding.risk_business_impact}",
+            f"Recommendation: {finding.recommended_remediation}",
+        ])
+    body = "".join(
+        f"<w:p><w:r><w:t>{html.escape(paragraph)}</w:t></w:r></w:p>"
+        for paragraph in paragraphs
+    )
+    document = (
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+        f"<w:body>{body}<w:sectPr/></w:body></w:document>"
+    )
+    content_types = (
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types "
+        "xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/word/document.xml\" "
+        "ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+        "</Types>"
+    )
+    rels = (
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships "
+        "xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" "
+        "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" "
+        "Target=\"word/document.xml\"/></Relationships>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", rels)
+        archive.writestr("word/document.xml", document)
     return buf.getvalue()
 
 

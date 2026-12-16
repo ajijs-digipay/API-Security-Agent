@@ -46,7 +46,7 @@
 
 1. **Configure Environment & Auth (FR-004, Sec 9):** Admin/QA Lead registers authorized QA/UAT target URLs, rate limits, concurrency, excluded destructive endpoints, and encrypted auth profiles (Primary + Secondary test identities).
 2. **Import & Compare (FR-001, FR-002):** QA uploads a Postman v2.1.0 JSON collection and/or Swagger/OpenAPI JSON/YAML spec. Unsupported Postman features (pre-request scripts, dynamic variables) are flagged rather than silently ignored, and a Postman-vs-OpenAPI diff highlights missing/inconsistent endpoints.
-3. **Endpoint Discovery (FR-003):** Endpoints are tagged to DigiPay modules (`MOD-01`..`MOD-07`), normalized, and listed with security and scan statuses.
+3. **Endpoint Discovery (FR-003):** Endpoints are grouped dynamically from Postman folders or OpenAPI tags. Missing module metadata becomes `Unassigned`; no predefined modules are injected.
 4. **AI Security Test Generation (FR-005):** The AI Engine generates OWASP API Security Top 10 scenarios tailored to each endpoint's schema, parameters, auth model, and DigiPay business domain. Generated scenarios remain distinct from executed and verified cases.
 5. **Approval & Controlled Scan Execution (FR-006, Sec 9):** QA Lead/Engineer selects passive or active mode and approves execution. The Safety Guard enforces environment authorization, production gate, destructive endpoint exclusions, request-rate limits, and cooperative cancellation.
 6. **Vulnerability Analysis & Risk Classification (FR-007, FR-008):** Potential findings include CVSS-informed severity (`Critical`–`Informational`), confidence level, masked request/response evidence, and remediation guidance. QA validates `Potential` findings into `Confirmed` or `False Positive`.

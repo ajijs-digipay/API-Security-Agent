@@ -4,8 +4,8 @@ Internal AI-assisted API Security Testing platform for **DigiPay.Guru** built wi
 
 ## Project Structure
 
-- `backend/` — FastAPI application, Postman v2.1.0 & OpenAPI JSON/YAML parsers, doc comparison, AI OWASP API Top 10 test generator, safety-guarded active/passive HTTP scanner, CVSS risk classifier, retesting engine, and multi-format report generator (`.xlsx`, `.csv`, `.json`, `.html`).
-- `frontend/` — React + TypeScript security operations console.
+- `backend/` — FastAPI application, Postman v2.1.0 & OpenAPI JSON/YAML parsers, collection versioning, dynamic module discovery, authentication mapping, AI OWASP API Top 10 test generator, safety-guarded active/passive HTTP scanner, CVSS risk classifier, retesting engine, and multi-format report generator.
+- `frontend/` — React + TypeScript security operations console with dynamic imports, modules, theme, verification, scan approval, finding traceability, and Jenkins guidance.
 - `mock_target/` — Controlled vulnerable/fixable DigiPay QA target API for end-to-end acceptance testing and retest verification.
 - `samples/` — DigiPay User Onboarding & Core Postman v2.1.0 collection and OpenAPI 3.0.3 YAML fixtures.
 - `scripts/jenkins_scan.py` & `Jenkinsfile` — Jenkins CI/CD scan automation and threshold gates.
@@ -30,8 +30,13 @@ cd ..
 ### 2. Start the DigiPay API Security Agent Portal (port 8082)
 
 ```powershell
+cd frontend
+npm run build
+cd ..
 backend\.venv\Scripts\uvicorn.exe app.main:app --app-dir backend --reload --port 8082
 ```
+
+The frontend must be rebuilt after React/TypeScript/CSS changes. Uvicorn serves `frontend/dist`; stopping and restarting it reloads backend changes. For an existing uvicorn process, stop it first, then run the command above again. If the browser shows an old bundle, use a hard refresh or clear the site cache.
 
 Open **`http://127.0.0.1:8082`** in your browser, click **Load DigiPay Sample**, generate AI test cases, and run an approved scan.
 

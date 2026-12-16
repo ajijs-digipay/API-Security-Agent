@@ -14,6 +14,22 @@
   --low: #22c55e;
 }
 
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f4f7fb;
+  --surface: #ffffff;
+  --surface-2: #eef2f7;
+  --border: #d8e0ea;
+  --text: #0f172a;
+  --muted: #64748b;
+  --accent: #0284c7;
+  --accent-strong: #0369a1;
+  --critical: #dc2626;
+  --high: #ea580c;
+  --medium: #ca8a04;
+  --low: #16a34a;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -39,6 +55,14 @@ body {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+:root[data-theme='light'] .sidebar {
+  background: #eaf0f7;
+}
+
+:root[data-theme='light'] .brand-title {
+  color: #0f172a;
 }
 
 .brand {
@@ -182,6 +206,12 @@ input, select, textarea {
   border-radius: 8px;
   padding: 8px 10px;
   font-size: 13px;
+}
+
+:root[data-theme='light'] input,
+:root[data-theme='light'] select,
+:root[data-theme='light'] textarea {
+  background: #ffffff;
 }
 
 table {

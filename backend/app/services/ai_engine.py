@@ -169,7 +169,11 @@ def _deterministic_scenarios(endpoint: Any, include_categories: set[str] | None 
         )
 
     # API6: Sensitive Business Flows (DigiPay fintech domain)
-    if mod_id in ("MOD-01", "MOD-02", "MOD-03", "MOD-04", "MOD-05", "MOD-07"):
+    sensitive_haystack = f"{endpoint.module_name} {endpoint.api_name} {endpoint.path_template}".lower()
+    if any(token in sensitive_haystack for token in (
+        "payment", "wallet", "balance", "transfer", "payout", "withdraw",
+        "transaction", "kyc", "identity", "profile", "account", "order",
+    )):
         add(
             "API6:2023 Unrestricted Access to Sensitive Business Flows",
             "input_injection",

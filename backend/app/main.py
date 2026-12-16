@@ -1,6 +1,6 @@
 import threading
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
@@ -48,7 +48,6 @@ from .security_utils import (
 )
 from .services.ai_engine import generate_test_cases_for_endpoint
 from .services.parsers import (
-    DIGIPAY_MODULES,
     compare_postman_and_openapi,
     parse_openapi_spec,
     parse_postman_collection,
@@ -59,12 +58,89 @@ from .services.reporting import (
     export_excel_report,
     export_html_report,
     export_json_report,
+    export_test_cases_csv,
+    export_test_cases_excel,
+    export_test_cases_pdf,
+    export_scan_pdf,
+    export_scan_docx,
+    export_findings_csv,
+    export_findings_excel,
+    export_findings_pdf,
 )
 from .services.scanner import retest_vulnerability, run_security_scan
 from .services.zap_client import check_zap_health
 
 
 Base.metadata.create_all(bind=engine)
+
+
+def _ensure_collection_import_columns() -> None:
+    """Add collection-version fields to databases created by earlier releases."""
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(collection_imports)")).fetchall()
+        } if settings.database_url.startswith("sqlite") else set()
+        if not existing:
+            return
+        additions = {
+            "sync_status": "VARCHAR(40) NOT NULL DEFAULT 'Imported'",
+            "collection_key": "VARCHAR(200) NOT NULL DEFAULT ''",
+            "collection_version_id": "VARCHAR(80) NOT NULL DEFAULT ''",
+            "previous_import_id": "INTEGER",
+            "change_summary": "JSON NOT NULL DEFAULT '{}'",
+        }
+        for column, ddl in additions.items():
+            if column not in existing:
+                conn.execute(text(f"ALTER TABLE collection_imports ADD COLUMN {column} {ddl}"))
+
+        env_existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(environments)")).fetchall()
+        } if settings.database_url.startswith("sqlite") else set()
+        env_additions = {
+            "variables": "JSON NOT NULL DEFAULT '{}'",
+            "status": "VARCHAR(40) NOT NULL DEFAULT 'Not Tested'",
+            "last_validation_at": "DATETIME",
+        }
+        for column, ddl in env_additions.items():
+            if env_existing and column not in env_existing:
+                conn.execute(text(f"ALTER TABLE environments ADD COLUMN {column} {ddl}"))
+
+        scan_existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(scan_jobs)")).fetchall()
+        } if settings.database_url.startswith("sqlite") else set()
+        scan_additions = {
+            "collection_filter": "INTEGER",
+            "endpoint_ids": "JSON NOT NULL DEFAULT '[]'",
+            "security_categories": "JSON NOT NULL DEFAULT '[]'",
+            "approval_summary": "JSON NOT NULL DEFAULT '{}'",
+        }
+        for column, ddl in scan_additions.items():
+            if scan_existing and column not in scan_existing:
+                conn.execute(text(f"ALTER TABLE scan_jobs ADD COLUMN {column} {ddl}"))
+
+        tc_existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(security_test_cases)")).fetchall()
+        } if settings.database_url.startswith("sqlite") else set()
+        tc_additions = {
+            "verification_status": "VARCHAR(40) NOT NULL DEFAULT 'AI Generated'",
+            "verified_by": "VARCHAR(120)",
+            "verified_at": "DATETIME",
+            "verification_method": "VARCHAR(160) NOT NULL DEFAULT ''",
+            "verification_remarks": "TEXT NOT NULL DEFAULT ''",
+            "ai_confidence": "FLOAT",
+        }
+        for column, ddl in tc_additions.items():
+            if tc_existing and column not in tc_existing:
+                conn.execute(text(f"ALTER TABLE security_test_cases ADD COLUMN {column} {ddl}"))
+
+
+_ensure_collection_import_columns()
 
 app = FastAPI(title=settings.app_name, version=settings.app_version)
 
@@ -209,6 +285,66 @@ def list_auth_profiles(db: Session = Depends(get_db)):
     return [_to_auth_out(p) for p in db.query(AuthProfile).order_by(AuthProfile.id.asc()).all()]
 
 
+@app.get("/api/auth-mappings")
+def list_auth_mappings(
+    collection_id: int | None = None,
+    module_id: str | None = None,
+    db: Session = Depends(get_db),
+):
+    q = db.query(ApiEndpoint)
+    if collection_id:
+        q = q.join(CollectionImport).filter(CollectionImport.id == collection_id)
+    if module_id:
+        q = q.filter(ApiEndpoint.module_id == module_id)
+
+    profiles = db.query(AuthProfile).all()
+    mapped_profiles = {
+        str(p.auth_type).strip().lower(): p
+        for p in profiles
+    }
+    mappings = []
+    for ep in q.order_by(ApiEndpoint.id.desc()).all():
+        ep_auth = str(ep.auth_type).strip()
+        ep_auth_key = ep_auth.lower().replace("  ", " ")
+        profile = mapped_profiles.get(ep_auth_key)
+        if ep_auth_key in ("bearer", "jwt"):
+            profile = profile or mapped_profiles.get("bearer") or mapped_profiles.get("jwt")
+
+        haystack = f"{ep.api_name} {ep.path_template}".lower()
+        if ep_auth.lower() in ("none", "", "noauth", "public"):
+            required = "No"
+            recommendation = "Public access may be required; verify this is intentional."
+        elif ep_auth.lower() in ("unknown", "unspecified"):
+            required = "Unknown"
+            recommendation = "Confirm authentication explicitly with API documentation or a controlled behavior test."
+        else:
+            required = "Yes"
+            if any(word in haystack for word in ("transfer", "payout", "payment", "wallet", "balance")):
+                recommendation = "Authentication and authorization required, including ownership validation."
+            elif any(word in haystack for word in ("profile", "user", "account", "transaction", "history")):
+                recommendation = "Authentication required; validate object-level and user ownership access."
+            elif "kyc" in haystack or "document" in haystack:
+                recommendation = "Authentication and access restrictions required."
+            else:
+                recommendation = "Configure authentication and validate access before scanning."
+
+        mappings.append({
+            "endpoint_id": ep.id,
+            "collection_id": ep.import_id,
+            "collection": ep.collection_import.source_name,
+            "module": ep.module_name,
+            "api_name": ep.api_name,
+            "endpoint": ep.path_template,
+            "authentication_type": ep_auth,
+            "authentication_required": required,
+            "configuration_status": "Configured" if profile and profile.encrypted_token else "Not Configured",
+            "recommendation": recommendation,
+            "validation_status": "Not Tested",
+            "source": "Explicitly/Postman/OpenAPI" if ep_auth.lower() not in ("none", "") else "Not explicitly defined",
+        })
+    return mappings
+
+
 @app.post("/api/auth-profiles", response_model=AuthProfileOut)
 def create_auth_profile(
     payload: AuthProfileCreate,
@@ -247,7 +383,50 @@ def _persist_import(
     parsed: dict[str, Any],
     project_name: str,
     release_version: str,
+    import_mode: str = "update",
 ) -> CollectionImport:
+    collection_key = f"{source_type}:{project_name.strip().lower()}:{parsed['source_name'].strip().lower()}"
+    if import_mode == "separate":
+        collection_key = f"{collection_key}:new:{uuid.uuid4().hex}"
+    previous = (
+        db.query(CollectionImport)
+        .filter(CollectionImport.collection_key == collection_key)
+        .order_by(CollectionImport.id.desc())
+        .first()
+    )
+    change_summary: dict[str, Any] = {
+        "added": [],
+        "removed": [],
+        "modified": [],
+        "parameter_changes": [],
+        "auth_changes": [],
+    }
+    if previous:
+        old_by_key = {(ep.method, ep.path_template): ep for ep in previous.endpoints}
+        new_by_key = {(ep["method"], ep["path_template"]): ep for ep in parsed["endpoints"]}
+        for key in sorted(new_by_key.keys() - old_by_key.keys()):
+            change_summary["added"].append({"method": key[0], "path": key[1], "api_name": new_by_key[key]["api_name"]})
+        for key in sorted(old_by_key.keys() - new_by_key.keys()):
+            change_summary["removed"].append({"method": key[0], "path": key[1], "api_name": old_by_key[key].api_name})
+        for key in sorted(old_by_key.keys() & new_by_key.keys()):
+            old, new = old_by_key[key], new_by_key[key]
+            modifications = []
+            if old.api_name != new["api_name"]:
+                modifications.append("API name")
+            if old.auth_type != new["auth_type"]:
+                change_summary["auth_changes"].append({
+                    "method": key[0],
+                    "path": key[1],
+                    "before": old.auth_type,
+                    "after": new["auth_type"],
+                })
+            if old.query_params != new["query_params"] or old.path_params != new["path_params"]:
+                change_summary["parameter_changes"].append({"method": key[0], "path": key[1]})
+            if old.request_body != new["request_body"] or old.response_schemas != new["response_schemas"]:
+                modifications.append("Request/response structure")
+            if modifications:
+                change_summary["modified"].append({"method": key[0], "path": key[1], "changes": modifications})
+
     imp = CollectionImport(
         project_name=project_name,
         release_version=release_version,
@@ -257,6 +436,11 @@ def _persist_import(
         total_endpoints=len(parsed["endpoints"]),
         collection_variables=parsed["collection_variables"],
         warnings=parsed["warnings"],
+        sync_status="Processing",
+        collection_key=collection_key,
+        collection_version_id=f"{source_type.upper()}-{uuid.uuid4().hex[:12].upper()}",
+        previous_import_id=previous.id if previous else None,
+        change_summary=change_summary,
         imported_by=actor.username,
     )
     db.add(imp)
@@ -292,6 +476,8 @@ def _persist_import(
         for e in oa_imp.endpoints:
             e.doc_status = "Matched" if (e.method, e.path_template) in matched_keys else "Missing in Postman"
 
+    imp.sync_status = "Partially Synchronized" if parsed["warnings"] or imp.doc_comparison.get("inconsistency_count") else "Synchronized"
+
     _log_audit(db, actor, f"import_{source_type}", "collection_import", str(imp.id), {"source_name": imp.source_name, "total_endpoints": imp.total_endpoints})
     db.commit()
     db.refresh(imp)
@@ -303,6 +489,7 @@ async def import_postman(
     file: UploadFile = File(...),
     project_name: str = Form("DigiPay Core"),
     release_version: str = Form("v1.0.0"),
+    import_mode: str = Form("update"),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(require_permission("import:write")),
 ):
@@ -311,7 +498,7 @@ async def import_postman(
         parsed = parse_postman_collection(raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _persist_import(db, actor, "postman", parsed, project_name, release_version)
+    return _persist_import(db, actor, "postman", parsed, project_name, release_version, import_mode)
 
 
 @app.post("/api/imports/openapi", response_model=CollectionImportOut)
@@ -319,6 +506,7 @@ async def import_openapi(
     file: UploadFile = File(...),
     project_name: str = Form("DigiPay Core"),
     release_version: str = Form("v1.0.0"),
+    import_mode: str = Form("update"),
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(require_permission("import:write")),
 ):
@@ -327,7 +515,7 @@ async def import_openapi(
         parsed = parse_openapi_spec(raw, file.filename or "openapi.yaml")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _persist_import(db, actor, "openapi", parsed, project_name, release_version)
+    return _persist_import(db, actor, "openapi", parsed, project_name, release_version, import_mode)
 
 
 @app.post("/api/imports/load-sample")
@@ -389,17 +577,26 @@ def list_endpoints(
     module_id: str | None = None,
     method: str | None = None,
     security_status: str | None = None,
+    auth_type: str | None = None,
+    scan_status: str | None = None,
+    import_id: int | None = None,
     source_type: str | None = None,
     search: str | None = None,
     db: Session = Depends(get_db),
 ):
     q = db.query(ApiEndpoint)
+    if import_id:
+        q = q.filter(ApiEndpoint.import_id == import_id)
     if module_id:
         q = q.filter(ApiEndpoint.module_id == module_id)
     if method:
         q = q.filter(ApiEndpoint.method == method.upper())
     if security_status:
         q = q.filter(ApiEndpoint.security_status == security_status)
+    if auth_type:
+        q = q.filter(ApiEndpoint.auth_type == auth_type)
+    if scan_status:
+        q = q.filter(ApiEndpoint.scan_status == scan_status)
     if source_type:
         q = q.join(CollectionImport).filter(CollectionImport.source_type == source_type)
     results = q.order_by(ApiEndpoint.id.desc()).all()
@@ -421,6 +618,8 @@ def generate_test_cases(
         q = q.filter(ApiEndpoint.id.in_(payload.endpoint_ids))
     elif payload.module_id:
         q = q.filter(ApiEndpoint.module_id == payload.module_id)
+    elif payload.collection_id:
+        q = q.filter(ApiEndpoint.import_id == payload.collection_id)
 
     endpoints = q.all()
     if not endpoints:
@@ -450,6 +649,7 @@ def generate_test_cases(
                 is_executed=False,
                 is_verified=False,
                 execution_status="Generated",
+                verification_status="AI Generated",
             )
             db.add(tc)
             created.append(tc)
@@ -465,6 +665,12 @@ def generate_test_cases(
 def list_test_cases(
     endpoint_id: int | None = None,
     execution_status: str | None = None,
+    collection_id: int | None = None,
+    module_id: str | None = None,
+    security_category: str | None = None,
+    verification_status: str | None = None,
+    risk_level: str | None = None,
+    generation_date: str | None = None,
     db: Session = Depends(get_db),
 ):
     q = db.query(SecurityTestCase)
@@ -472,6 +678,22 @@ def list_test_cases(
         q = q.filter(SecurityTestCase.endpoint_id == endpoint_id)
     if execution_status:
         q = q.filter(SecurityTestCase.execution_status == execution_status)
+    if security_category:
+        q = q.filter(SecurityTestCase.security_category == security_category)
+    if verification_status:
+        q = q.filter(SecurityTestCase.verification_status == verification_status)
+    if risk_level:
+        q = q.filter(SecurityTestCase.risk_level == risk_level)
+    if module_id:
+        q = q.join(ApiEndpoint).filter(ApiEndpoint.module_id == module_id)
+    if collection_id:
+        q = q.join(ApiEndpoint).filter(ApiEndpoint.import_id == collection_id)
+    if generation_date:
+        try:
+            dt = datetime.fromisoformat(generation_date)
+            q = q.filter(SecurityTestCase.created_at >= dt)
+        except ValueError:
+            pass
     return q.order_by(SecurityTestCase.id.desc()).all()
 
 
@@ -487,14 +709,80 @@ def update_test_case(
         raise HTTPException(status_code=404, detail="Test case not found.")
     if payload.is_approved is not None:
         tc.is_approved = payload.is_approved
+        if payload.is_approved:
+            tc.verification_status = "Approved"
     if payload.is_verified is not None:
         tc.is_verified = payload.is_verified
+        if payload.is_verified:
+            tc.verification_status = "Verified"
+            tc.verified_by = actor.username
+            tc.verified_at = datetime.now(timezone.utc)
+            tc.verification_method = payload.verification_method or "QA review"
+            tc.verification_remarks = payload.verification_remarks or payload.remarks or ""
+        elif payload.verification_status is None:
+            tc.verification_status = "QA Reviewed"
+    if payload.verification_status is not None:
+        allowed = {"AI Generated", "Pending Review", "QA Reviewed", "Verified", "Approved", "Executed", "Passed", "Failed", "Not Applicable"}
+        if payload.verification_status not in allowed:
+            raise HTTPException(status_code=400, detail="Invalid verification status.")
+        tc.verification_status = payload.verification_status
+    if payload.verification_method is not None:
+        tc.verification_method = payload.verification_method
+    if payload.verification_remarks is not None:
+        tc.verification_remarks = payload.verification_remarks
+    if payload.ai_confidence is not None:
+        tc.ai_confidence = payload.ai_confidence
     if payload.remarks is not None:
         tc.remarks = payload.remarks
     _log_audit(db, actor, "update_test_case", "security_test_case", str(tc.id), payload.model_dump(exclude_none=True))
     db.commit()
     db.refresh(tc)
     return tc
+
+
+@app.get("/api/test-cases/export")
+def export_test_cases(
+    fmt: str = Query("xlsx", pattern="^(xlsx|csv|pdf)$"),
+    collection_id: int | None = None,
+    module_id: str | None = None,
+    security_category: str | None = None,
+    verification_status: str | None = None,
+    risk_level: str | None = None,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("report:export")),
+):
+    q = db.query(SecurityTestCase)
+    if security_category:
+        q = q.filter(SecurityTestCase.security_category == security_category)
+    if verification_status:
+        q = q.filter(SecurityTestCase.verification_status == verification_status)
+    if risk_level:
+        q = q.filter(SecurityTestCase.risk_level == risk_level)
+    if module_id:
+        q = q.join(ApiEndpoint).filter(ApiEndpoint.module_id == module_id)
+    if collection_id:
+        q = q.join(ApiEndpoint).filter(ApiEndpoint.import_id == collection_id)
+    test_cases = q.order_by(SecurityTestCase.id.desc()).all()
+    _log_audit(db, actor, "export_test_cases", "security_test_cases", fmt, {
+        "count": len(test_cases),
+        "collection_id": collection_id,
+        "module_id": module_id,
+    })
+    db.commit()
+    if fmt == "csv":
+        content = export_test_cases_csv(test_cases)
+        media_type = "text/csv"
+    elif fmt == "pdf":
+        content = export_test_cases_pdf(test_cases)
+        media_type = "application/pdf"
+    else:
+        content = export_test_cases_excel(test_cases)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="digipay_security_test_cases.{fmt}"'},
+    )
 
 
 # ---------- Security Scans (FR-006, Section 9) ----------
@@ -522,6 +810,8 @@ def launch_scan(
     db: Session = Depends(get_db),
     actor: ActorContext = Depends(require_permission("scan:run")),
 ):
+    if payload.scan_mode == "active" and not payload.approved:
+        raise HTTPException(status_code=403, detail="Active scanning requires explicit approved=true confirmation.")
     env = db.query(EnvironmentConfig).filter(EnvironmentConfig.id == payload.environment_id).first()
     if not env:
         raise HTTPException(status_code=404, detail="Target environment not found.")
@@ -544,6 +834,8 @@ def launch_scan(
         ep_q = ep_q.filter(ApiEndpoint.id.in_(payload.endpoint_ids))
     elif payload.module_filter:
         ep_q = ep_q.filter(ApiEndpoint.module_id == payload.module_filter)
+    elif payload.collection_id:
+        ep_q = ep_q.filter(ApiEndpoint.import_id == payload.collection_id)
     endpoints = ep_q.all()
     if not endpoints:
         raise HTTPException(status_code=400, detail="No API endpoints available to scan.")
@@ -581,6 +873,21 @@ def launch_scan(
         approved_by=actor.username,
         started_by=actor.username,
         zap_used=payload.use_zap,
+        collection_filter=payload.collection_id,
+        endpoint_ids=[ep.id for ep in endpoints],
+        security_categories=payload.security_categories or ["Authentication", "Authorization", "Input Validation", "API Configuration", "Sensitive Data", "Rate Limiting", "Business Logic"],
+        approval_summary={
+            "collection_id": payload.collection_id,
+            "module_id": payload.module_filter,
+            "environment_id": env.id,
+            "environment": env.name,
+            "endpoint_count": len(endpoints),
+            "scan_mode": payload.scan_mode,
+            "approved": payload.approved,
+            "categories": payload.security_categories,
+            "request_rate_limit": env.rate_limit_rps,
+            "max_requests": env.max_requests_per_scan,
+        },
     )
     db.add(scan)
     db.flush()
@@ -610,6 +917,33 @@ def get_scan(scan_id: int, db: Session = Depends(get_db)):
     return scan
 
 
+@app.get("/api/scans/{scan_id}/export")
+def export_scan_report(
+    scan_id: int,
+    fmt: str = Query("pdf", pattern="^(pdf|docx)$"),
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("report:export")),
+):
+    scan = db.query(ScanJob).filter(ScanJob.id == scan_id).first()
+    if not scan:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+    env = db.query(EnvironmentConfig).filter(EnvironmentConfig.id == scan.environment_id).first()
+    findings = db.query(VulnerabilityFinding).filter(VulnerabilityFinding.scan_id == scan.id).all()
+    if fmt == "docx":
+        content = export_scan_docx(scan, findings, env)
+        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    else:
+        content = export_scan_pdf(scan, findings, env)
+        media_type = "application/pdf"
+    _log_audit(db, actor, "export_scan_report", "scan_job", scan.scan_code, {"format": fmt, "findings": len(findings)})
+    db.commit()
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{scan.scan_code}_security_report.{fmt}"'},
+    )
+
+
 @app.post("/api/scans/{scan_id}/cancel", response_model=ScanJobOut)
 def cancel_scan(
     scan_id: int,
@@ -635,6 +969,9 @@ def list_findings(
     module_id: str | None = None,
     validation_status: str | None = None,
     lifecycle_status: str | None = None,
+    collection_id: int | None = None,
+    scan_id: int | None = None,
+    release_version: str | None = None,
     db: Session = Depends(get_db),
 ):
     q = db.query(VulnerabilityFinding)
@@ -646,6 +983,12 @@ def list_findings(
         q = q.filter(VulnerabilityFinding.validation_status == validation_status)
     if lifecycle_status:
         q = q.filter(VulnerabilityFinding.lifecycle_status == lifecycle_status)
+    if scan_id:
+        q = q.filter(VulnerabilityFinding.scan_id == scan_id)
+    if release_version:
+        q = q.filter(VulnerabilityFinding.release_version == release_version)
+    if collection_id:
+        q = q.join(ApiEndpoint).filter(ApiEndpoint.import_id == collection_id)
     return q.order_by(VulnerabilityFinding.id.desc()).all()
 
 
@@ -711,17 +1054,70 @@ def trigger_retest(
     return history
 
 
+@app.get("/api/findings/export")
+def export_findings(
+    fmt: str = Query("xlsx", pattern="^(xlsx|csv|pdf)$"),
+    collection_id: int | None = None,
+    module_id: str | None = None,
+    scan_id: int | None = None,
+    release_version: str | None = None,
+    severity: str | None = None,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("report:export")),
+):
+    q = db.query(VulnerabilityFinding)
+    if severity:
+        q = q.filter(VulnerabilityFinding.severity == severity)
+    if module_id:
+        q = q.filter(VulnerabilityFinding.module_id == module_id)
+    if scan_id:
+        q = q.filter(VulnerabilityFinding.scan_id == scan_id)
+    if release_version:
+        q = q.filter(VulnerabilityFinding.release_version == release_version)
+    if collection_id:
+        q = q.join(ApiEndpoint).filter(ApiEndpoint.import_id == collection_id)
+    findings = q.order_by(VulnerabilityFinding.id.desc()).all()
+    _log_audit(db, actor, "export_findings", "vulnerability_findings", fmt, {
+        "count": len(findings),
+        "collection_id": collection_id,
+        "module_id": module_id,
+        "scan_id": scan_id,
+    })
+    db.commit()
+    if fmt == "csv":
+        content = export_findings_csv(findings)
+        media_type = "text/csv"
+    elif fmt == "pdf":
+        content = export_findings_pdf(findings)
+        media_type = "application/pdf"
+    else:
+        content = export_findings_excel(findings)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="digipay_vulnerability_findings.{fmt}"'},
+    )
+
+
 # ---------- Dashboard (FR-009) ----------
 @app.get("/api/dashboard")
 def get_dashboard(
     project_name: str | None = None,
     release_version: str | None = None,
     module_id: str | None = None,
+    import_id: int | None = None,
+    method: str | None = None,
+    scan_status: str | None = None,
     from_date: str | None = None,
     db: Session = Depends(get_db),
 ):
     ep_q = db.query(ApiEndpoint)
     f_q = db.query(VulnerabilityFinding)
+    if import_id:
+        ep_q = ep_q.filter(ApiEndpoint.import_id == import_id)
+        matching_ep_ids = [ep.id for ep in ep_q.all()]
+        f_q = f_q.filter(VulnerabilityFinding.endpoint_id.in_(matching_ep_ids)) if matching_ep_ids else f_q.filter(False)
     if project_name:
         ep_q = ep_q.filter(ApiEndpoint.project_name == project_name)
         f_q = f_q.filter(VulnerabilityFinding.project_name == project_name)
@@ -731,6 +1127,10 @@ def get_dashboard(
     if module_id:
         ep_q = ep_q.filter(ApiEndpoint.module_id == module_id)
         f_q = f_q.filter(VulnerabilityFinding.module_id == module_id)
+    if method:
+        ep_q = ep_q.filter(ApiEndpoint.method == method.upper())
+    if scan_status:
+        ep_q = ep_q.filter(ApiEndpoint.scan_status == scan_status)
     if from_date:
         try:
             dt = datetime.fromisoformat(from_date)
@@ -746,13 +1146,18 @@ def get_dashboard(
     active_findings = [f for f in findings if f.validation_status != "False Positive"]
 
     module_coverage = []
-    for mod_id, mod_name, _ in DIGIPAY_MODULES:
-        mod_eps = [e for e in endpoints if e.module_id == mod_id]
+    modules: dict[str, dict[str, Any]] = {}
+    for endpoint in endpoints:
+        modules.setdefault(endpoint.module_id, {
+            "module_id": endpoint.module_id,
+            "module_name": endpoint.module_name,
+        })
+    for module in modules.values():
+        mod_eps = [e for e in endpoints if e.module_id == module["module_id"]]
         mod_tested = [e for e in mod_eps if e.scan_status == "Completed"]
-        mod_findings = [f for f in active_findings if f.module_id == mod_id and f.lifecycle_status not in ("Retest Passed", "Closed")]
+        mod_findings = [f for f in active_findings if f.module_id == module["module_id"] and f.lifecycle_status not in ("Retest Passed", "Closed")]
         module_coverage.append({
-            "module_id": mod_id,
-            "module_name": mod_name,
+            **module,
             "total_apis": len(mod_eps),
             "tested_apis": len(mod_tested),
             "open_findings": len(mod_findings),
@@ -760,6 +1165,8 @@ def get_dashboard(
         })
 
     return {
+        "total_imported_collections": db.query(CollectionImport).count(),
+        "total_api_modules": len(modules),
         "total_apis_discovered": len(endpoints),
         "total_apis_tested": len([e for e in endpoints if e.scan_status == "Completed"]),
         "total_test_cases_generated": len(test_cases),
@@ -778,7 +1185,37 @@ def get_dashboard(
     }
 
 
-# ---------- Reports (FR-010) ----------
+# ---------- Reports & Jenkins (FR-010 / CR-08) ----------
+@app.get("/api/jenkins/config")
+def jenkins_config(db: Session = Depends(get_db)):
+    return {
+        "integration": "DigiPay API Security Agent Jenkins Runner",
+        "health_endpoint": "/api/health",
+        "scan_endpoint": "/api/scans",
+        "report_endpoint": "/api/reports/export",
+        "recommended_report_formats": ["json", "xlsx", "csv", "html"],
+        "credentials": "Store API credentials and auth tokens in Jenkins Credentials; never commit secrets.",
+        "execution_modes": ["manual", "scheduled", "release-based", "selected-module"],
+        "security_gate_defaults": {
+            "critical": {"limit": 1, "action": "Block release recommendation"},
+            "high": {"limit": 5, "action": "Require review and approval"},
+            "medium": {"limit": None, "action": "Review based on risk and business impact"},
+            "low": {"limit": None, "action": "Track for remediation"},
+        },
+        "pipeline_steps": [
+            "Checkout source code",
+            "Load selected Postman collection",
+            "Validate API and environment configuration",
+            "Execute approved security scan",
+            "Collect scan results",
+            "Generate and archive reports",
+            "Evaluate security thresholds",
+            "Notify QA and Development",
+        ],
+        "human_approval": "Pipeline success or report generation does not automatically approve a release.",
+    }
+
+
 @app.get("/api/reports/export")
 def export_report(
     fmt: str = Query("json", pattern="^(xlsx|csv|json|html)$"),
@@ -834,7 +1271,15 @@ if FRONTEND_ASSETS_DIR.exists():
 def serve_portal_root():
     index_file = FRONTEND_DIST_DIR / "index.html"
     if index_file.exists():
-        return FileResponse(str(index_file))
+        return Response(
+            content=index_file.read_text(encoding="utf-8"),
+            media_type="text/html",
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "Expires": "0",
+            },
+        )
     return HTMLResponse(
         "<h2>DigiPay API Security Agent API is running</h2>"
         "<p>Frontend build not found in <code>frontend/dist</code>. Run <code>npm run build</code> in <code>frontend/</code> "

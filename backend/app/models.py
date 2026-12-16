@@ -25,6 +25,9 @@ class EnvironmentConfig(Base):
     max_requests_per_scan: Mapped[int] = mapped_column(Integer, default=150)
     request_timeout_sec: Mapped[float] = mapped_column(Float, default=10.0)
     excluded_patterns: Mapped[list] = mapped_column(JSON, default=list)
+    variables: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(40), default="Not Tested")
+    last_validation_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -60,6 +63,11 @@ class CollectionImport(Base):
     collection_variables: Mapped[dict] = mapped_column(JSON, default=dict)
     warnings: Mapped[list] = mapped_column(JSON, default=list)
     doc_comparison: Mapped[dict] = mapped_column(JSON, default=dict)
+    sync_status: Mapped[str] = mapped_column(String(40), default="Imported")
+    collection_key: Mapped[str] = mapped_column(String(200), default="")
+    collection_version_id: Mapped[str] = mapped_column(String(80), default="")
+    previous_import_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    change_summary: Mapped[dict] = mapped_column(JSON, default=dict)
     imported_by: Mapped[str] = mapped_column(String(120), default="qa-lead")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -74,8 +82,8 @@ class ApiEndpoint(Base):
     import_id: Mapped[int] = mapped_column(ForeignKey("collection_imports.id", ondelete="CASCADE"), nullable=False)
     project_name: Mapped[str] = mapped_column(String(120), default="DigiPay Core")
     release_version: Mapped[str] = mapped_column(String(60), default="v1.0.0")
-    module_id: Mapped[str] = mapped_column(String(20), default="MOD-01")
-    module_name: Mapped[str] = mapped_column(String(80), default="User Onboarding")
+    module_id: Mapped[str] = mapped_column(String(40), default="MOD-UNASSIGNED")
+    module_name: Mapped[str] = mapped_column(String(80), default="Unassigned")
     folder_name: Mapped[str] = mapped_column(String(120), default="")
     api_name: Mapped[str] = mapped_column(String(200), nullable=False)
     method: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -124,6 +132,12 @@ class SecurityTestCase(Base):
     evidence: Mapped[dict] = mapped_column(JSON, default=dict)
     remarks: Mapped[str] = mapped_column(Text, default="")
     generation_source: Mapped[str] = mapped_column(String(40), default="AI-Assisted")
+    verification_status: Mapped[str] = mapped_column(String(40), default="AI Generated")
+    verified_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verification_method: Mapped[str] = mapped_column(String(160), default="")
+    verification_remarks: Mapped[str] = mapped_column(Text, default="")
+    ai_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     endpoint: Mapped["ApiEndpoint"] = relationship(back_populates="test_cases")
@@ -150,6 +164,10 @@ class ScanJob(Base):
     zap_used: Mapped[bool] = mapped_column(Boolean, default=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     execution_log: Mapped[list] = mapped_column(JSON, default=list)
+    collection_filter: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    endpoint_ids: Mapped[list] = mapped_column(JSON, default=list)
+    security_categories: Mapped[list] = mapped_column(JSON, default=list)
+    approval_summary: Mapped[dict] = mapped_column(JSON, default=dict)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -165,7 +183,7 @@ class VulnerabilityFinding(Base):
     test_case_id: Mapped[int | None] = mapped_column(ForeignKey("security_test_cases.id"), nullable=True)
     project_name: Mapped[str] = mapped_column(String(120), default="DigiPay Core")
     release_version: Mapped[str] = mapped_column(String(60), default="v1.0.0")
-    module_id: Mapped[str] = mapped_column(String(20), default="MOD-01")
+    module_id: Mapped[str] = mapped_column(String(40), default="MOD-UNASSIGNED")
     title: Mapped[str] = mapped_column(String(240), nullable=False)
     api_endpoint: Mapped[str] = mapped_column(String(600), nullable=False)
     http_method: Mapped[str] = mapped_column(String(16), nullable=False)
@@ -188,6 +206,18 @@ class VulnerabilityFinding(Base):
 
     endpoint: Mapped["ApiEndpoint"] = relationship(back_populates="findings")
     retests: Mapped[list["RetestHistory"]] = relationship(back_populates="finding", cascade="all, delete-orphan")
+
+    @property
+    def collection_name(self) -> str:
+        return self.endpoint.collection_import.source_name if self.endpoint and self.endpoint.collection_import else ""
+
+    @property
+    def collection_version_id(self) -> str:
+        return self.endpoint.collection_import.collection_version_id if self.endpoint and self.endpoint.collection_import else ""
+
+    @property
+    def api_name(self) -> str:
+        return self.endpoint.api_name if self.endpoint else ""
 
 
 class RetestHistory(Base):

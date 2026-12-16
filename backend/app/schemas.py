@@ -15,6 +15,7 @@ class EnvironmentCreate(BaseModel):
     max_requests_per_scan: int = Field(default=150, ge=10, le=2000)
     request_timeout_sec: float = Field(default=10.0, ge=1.0, le=60.0)
     excluded_patterns: list[str] = Field(default_factory=lambda: ["/payout/execute", "/transfer/confirm"])
+    variables: dict[str, str] = Field(default_factory=dict)
 
 
 class EnvironmentOut(BaseModel):
@@ -31,6 +32,9 @@ class EnvironmentOut(BaseModel):
     max_requests_per_scan: int
     request_timeout_sec: float
     excluded_patterns: list[str]
+    variables: dict[str, str]
+    status: str
+    last_validation_at: datetime | None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -77,6 +81,11 @@ class CollectionImportOut(BaseModel):
     collection_variables: dict[str, Any]
     warnings: list[str]
     doc_comparison: dict[str, Any]
+    sync_status: str
+    collection_key: str
+    collection_version_id: str
+    previous_import_id: int | None
+    change_summary: dict[str, Any]
     imported_by: str
     created_at: datetime
 
@@ -118,12 +127,17 @@ class EndpointOut(BaseModel):
 class TestCaseGenerateRequest(BaseModel):
     endpoint_ids: list[int] | None = None
     module_id: str | None = None
+    collection_id: int | None = None
     include_owasp_categories: list[str] | None = None
 
 
 class TestCaseUpdateRequest(BaseModel):
     is_approved: bool | None = None
     is_verified: bool | None = None
+    verification_status: str | None = None
+    verification_method: str | None = None
+    verification_remarks: str | None = None
+    ai_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     remarks: str | None = None
 
 
@@ -146,6 +160,12 @@ class SecurityTestCaseOut(BaseModel):
     execution_status: str
     evidence: dict[str, Any]
     remarks: str
+    verification_status: str
+    verified_by: str | None
+    verified_at: datetime | None
+    verification_method: str
+    verification_remarks: str
+    ai_confidence: float | None
     generation_source: str
     created_at: datetime
 
@@ -161,6 +181,9 @@ class ScanLaunchRequest(BaseModel):
     auth_profile_id: int | None = None
     scan_mode: str = "active"  # passive | active
     use_zap: bool = False
+    collection_id: int | None = None
+    security_categories: list[str] = Field(default_factory=list)
+    approved: bool = False
 
 
 class ScanJobOut(BaseModel):
@@ -180,6 +203,10 @@ class ScanJobOut(BaseModel):
     approved_by: str
     started_by: str
     zap_used: bool
+    collection_filter: int | None
+    endpoint_ids: list[int]
+    security_categories: list[str]
+    approval_summary: dict[str, Any]
     error_message: str | None
     execution_log: list[str]
     started_at: datetime | None
@@ -244,6 +271,9 @@ class FindingOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     retests: list[RetestHistoryOut] = []
+    collection_name: str = ""
+    collection_version_id: str = ""
+    api_name: str = ""
 
     model_config = {"from_attributes": True}
 

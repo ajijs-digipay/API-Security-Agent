@@ -12,7 +12,11 @@ def main() -> int:
     parser.add_argument("--env-id", type=int, required=True)
     parser.add_argument("--auth-id", type=int, default=1)
     parser.add_argument("--module", default="")
+    parser.add_argument("--collection-id", type=int, default=None)
+    parser.add_argument("--fail-on-medium", type=int, default=None)
+    parser.add_argument("--fail-on-low", type=int, default=None)
     parser.add_argument("--mode", choices=["active", "passive"], default="active")
+    parser.add_argument("--approved", choices=["true", "false"], default="true")
     parser.add_argument("--project", default="DigiPay Core")
     parser.add_argument("--release", default="v1.0.0")
     parser.add_argument("--fail-on-critical", type=int, default=1)
@@ -39,6 +43,8 @@ def main() -> int:
                 "environment_id": args.env_id,
                 "auth_profile_id": args.auth_id,
                 "scan_mode": args.mode,
+                "collection_id": args.collection_id,
+                "approved": args.mode == "passive" or args.approved.lower() == "true",
             },
         )
         scan_resp.raise_for_status()
@@ -55,10 +61,14 @@ def main() -> int:
         dash = client.get(f"{base}/api/dashboard").json()
         crit = dash.get("critical_vulnerabilities", 0)
         high = dash.get("high_vulnerabilities", 0)
-        print(json.dumps({"critical": crit, "high": high, "total_apis": dash.get("total_apis_discovered")}, indent=2))
+        medium = dash.get("medium_vulnerabilities", 0)
+        low = dash.get("low_vulnerabilities", 0)
+        print(json.dumps({"critical": crit, "high": high, "medium": medium, "low": low, "total_apis": dash.get("total_apis_discovered")}, indent=2))
 
-        if crit >= args.fail_on_critical or high >= args.fail_on_high:
-            print(f"Threshold exceeded: Critical={crit} (limit {args.fail_on_critical}), High={high} (limit {args.fail_on_high})")
+        medium_exceeded = args.fail_on_medium is not None and medium >= args.fail_on_medium
+        low_exceeded = args.fail_on_low is not None and low >= args.fail_on_low
+        if crit >= args.fail_on_critical or high >= args.fail_on_high or medium_exceeded or low_exceeded:
+            print(f"Threshold exceeded: Critical={crit}, High={high}, Medium={medium}, Low={low}")
             return 1
     return 0
 

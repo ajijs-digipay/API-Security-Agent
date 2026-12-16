@@ -343,7 +343,7 @@ def run_security_scan(
                 if vulnerable:
                     tc.execution_status = "Failed"
                     endpoint_failures[ep.id] = endpoint_failures.get(ep.id, 0) + 1
-                    severity, cvss_score, cvss_vector, confidence, impact = classify_finding(tc.check_key, ep.module_id)
+                    severity, cvss_score, cvss_vector, confidence, impact = classify_finding(tc.check_key, ep.module_id, ep.module_name)
                     ai_analysis, remediation = analyze_finding_with_ai(
                         vuln_title or tc.test_scenario,
                         tc.check_key,
@@ -391,7 +391,7 @@ def run_security_scan(
             ep.scan_status = "Completed"
             ep.security_status = "Failed" if endpoint_failures.get(ep.id, 0) > 0 else "Passed"
 
-        scan_job.status = "Completed"
+        scan_job.status = "Completed with Findings" if scan_job.findings_count > 0 else "Completed"
         scan_job.completed_at = datetime.now(timezone.utc)
         logs.append(f"Scan completed: {scan_job.completed_checks} checks executed, {scan_job.findings_count} potential findings recorded.")
         scan_job.execution_log = logs

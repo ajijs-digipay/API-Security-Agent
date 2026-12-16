@@ -9,19 +9,6 @@ class RiskProfile:
     confidence: str
 
 
-MODULE_CRITICALITY = {
-    "MOD-01": "User Onboarding & Account Access",
-    "MOD-02": "Wallet Top-up & Funding",
-    "MOD-03": "P2P / Account Transfer",
-    "MOD-04": "Bank Payout & Disbursement",
-    "MOD-05": "Payment Request Collection",
-    "MOD-06": "Transaction Ledger & History",
-    "MOD-07": "Customer KYC & PII Verification",
-}
-
-HIGH_IMPACT_MODULES = {"MOD-02", "MOD-03", "MOD-04", "MOD-07"}
-
-
 DEFAULT_RISK_MAP: dict[str, RiskProfile] = {
     "auth_missing": RiskProfile("Critical", 9.1, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N", "High"),
     "auth_invalid": RiskProfile("High", 8.2, "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:L/A:N", "High"),
@@ -38,18 +25,19 @@ DEFAULT_RISK_MAP: dict[str, RiskProfile] = {
 }
 
 
-def classify_finding(check_key: str, module_id: str) -> tuple[str, float, str, str, str]:
+def classify_finding(check_key: str, module_id: str, module_name: str = "") -> tuple[str, float, str, str, str]:
     profile = DEFAULT_RISK_MAP.get(
         check_key,
         RiskProfile("Medium", 5.0, "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N", "Medium"),
     )
     severity = profile.severity
     score = profile.cvss_score
-    if module_id in HIGH_IMPACT_MODULES and severity == "High" and check_key in ("mass_assignment", "input_injection"):
+    high_impact_haystack = f"{module_id} {module_name}".lower()
+    if any(token in high_impact_haystack for token in ("wallet", "transfer", "payout", "kyc", "payment", "transaction")) and severity == "High" and check_key in ("mass_assignment", "input_injection"):
         severity = "Critical"
         score = min(9.8, round(score + 0.9, 1))
 
-    domain = MODULE_CRITICALITY.get(module_id, "Fintech API Operations")
+    domain = module_name or "Fintech API Operations"
     impact = (
         f"Affects {domain} ({module_id}). Exploitation could expose sensitive customer/KYC records, "
         f"compromise wallet/transfer integrity, or weaken regulatory compliance."

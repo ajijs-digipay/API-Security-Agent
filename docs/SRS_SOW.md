@@ -1,11 +1,11 @@
 # DigiPay API Security Agent
 ## Software Requirement Specification (SRS) & Statement of Work (SOW)
 
-**Document Version:** 1.0  
+**Document Version:** 1.1  
 **Project:** DigiPay API Security Agent  
 **Organization:** DigiPay.Guru  
 **Prepared By:** QA Team  
-**Document Status:** Proposed – For Technical Review  
+**Document Status:** Implemented through Phase 8 – Final QA Acceptance Pending  
 **Project Type:** Internal Software Development  
 **Priority:** High
 
@@ -89,17 +89,9 @@ The system should be capable of:
 - Advanced GraphQL and SOAP testing unless separately approved.
 - Automatic remediation of application vulnerabilities.
 
-## 3. Supported DigiPay API Modules
+## 3. Dynamic API Modules
 
-| ID | API Module | Priority |
-|---|---|---|
-| MOD-01 | User Onboarding | P1 |
-| MOD-02 | Top-up Wallet | P1 |
-| MOD-03 | Transfer | P1 |
-| MOD-04 | Payout | P1 |
-| MOD-05 | Payment Request | P2 |
-| MOD-06 | Transaction Status & History | P1 |
-| MOD-07 | KYC | P1 |
+Predefined DigiPay modules are not automatically displayed. Modules are dynamically discovered from Postman folder names, nested folders, OpenAPI tags, or explicitly configured authorized mappings. APIs without module metadata are assigned to `Unassigned`. Import and collection versions preserve historical module/API references.
 
 ## 4. Functional Requirements
 

@@ -25,6 +25,8 @@ export interface ModuleCoverage {
 }
 
 export interface DashboardData {
+  total_imported_collections: number;
+  total_api_modules: number;
   total_apis_discovered: number;
   total_apis_tested: number;
   total_test_cases_generated: number;
@@ -56,6 +58,9 @@ export interface EnvironmentConfig {
   max_requests_per_scan: number;
   request_timeout_sec: number;
   excluded_patterns: string[];
+  variables: Record<string, string>;
+  status: string;
+  last_validation_at: string | null;
 }
 
 export interface AuthProfile {
@@ -71,6 +76,21 @@ export interface AuthProfile {
   is_isolated_test_account: boolean;
 }
 
+export interface AuthMapping {
+  endpoint_id: number;
+  collection_id: number;
+  collection: string;
+  module: string;
+  api_name: string;
+  endpoint: string;
+  authentication_type: string;
+  authentication_required: string;
+  configuration_status: string;
+  recommendation: string;
+  validation_status: string;
+  source: string;
+}
+
 export interface CollectionImport {
   id: number;
   project_name: string;
@@ -80,6 +100,11 @@ export interface CollectionImport {
   format_version: string;
   total_endpoints: number;
   warnings: string[];
+  sync_status: string;
+  collection_key: string;
+  collection_version_id: string;
+  previous_import_id: number | null;
+  change_summary: Record<string, unknown>;
   imported_by: string;
   created_at: string;
 }
@@ -101,6 +126,7 @@ export interface DocComparison {
 
 export interface ApiEndpoint {
   id: number;
+  import_id: number;
   endpoint_code: string;
   project_name: string;
   release_version: string;
@@ -117,6 +143,8 @@ export interface ApiEndpoint {
   query_params: { key: string; value?: string; required?: boolean }[];
   path_params: { key: string; value?: string }[];
   request_body: Record<string, unknown>;
+  response_schemas: Record<string, unknown>;
+  examples: { name: string; status: string; code: number; body_preview: string }[];
   has_scripts: boolean;
   script_warnings: string[];
   doc_status: string;
@@ -143,6 +171,13 @@ export interface SecurityTestCase {
   execution_status: string;
   generation_source: string;
   remarks: string;
+  required_test_data: Record<string, unknown>;
+  verification_status: string;
+  verified_by: string | null;
+  verified_at: string | null;
+  verification_method: string;
+  verification_remarks: string;
+  ai_confidence: number | null;
 }
 
 export interface ScanJob {
@@ -162,6 +197,10 @@ export interface ScanJob {
   started_by: string;
   zap_used: boolean;
   error_message: string | null;
+  collection_filter: number | null;
+  endpoint_ids: number[];
+  security_categories: string[];
+  approval_summary: Record<string, unknown>;
   execution_log: string[];
   started_at: string | null;
   completed_at: string | null;
@@ -197,4 +236,12 @@ export interface VulnerabilityFinding {
   lifecycle_status: string;
   ai_analysis: string;
   retests: RetestHistory[];
+  scan_id: number;
+  endpoint_id: number;
+  test_case_id: number | null;
+  project_name: string;
+  release_version: string;
+  collection_name: string;
+  collection_version_id: string;
+  api_name: string;
 }
