@@ -1,0 +1,108 @@
+openapi: 3.0.3
+info:
+  title: DigiPay User Onboarding & Core API
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:8010
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+security:
+  - BearerAuth: []
+paths:
+  /api/v1/onboarding/register:
+    post:
+      tags: [User Onboarding]
+      summary: Register User
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [full_name, phone, email]
+              properties:
+                full_name: { type: string }
+                phone: { type: string }
+                email: { type: string }
+      responses:
+        "201":
+          description: User registered
+  /api/v1/onboarding/users/{userId}/profile:
+    get:
+      tags: [User Onboarding]
+      summary: Get User Profile
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Profile fetched
+  /api/v1/onboarding/verify-otp:
+    post:
+      tags: [User Onboarding]
+      summary: Verify OTP
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                phone: { type: string }
+                otp: { type: string }
+      responses:
+        "200":
+          description: OTP verified
+  /api/v1/wallet/topup:
+    post:
+      tags: [Top-up Wallet]
+      summary: Top-up Wallet Balance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                user_id: { type: string }
+                amount: { type: number }
+      responses:
+        "200":
+          description: Wallet credited
+  /api/v1/kyc/{userId}/status:
+    get:
+      tags: [KYC]
+      summary: Get KYC Status
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: KYC status returned
+  /api/v1/transfer/initiate:
+    post:
+      tags: [Transfer]
+      summary: Initiate P2P Transfer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                from_user: { type: string }
+                to_user: { type: string }
+                amount: { type: number }
+      responses:
+        "200":
+          description: Transfer initiated
