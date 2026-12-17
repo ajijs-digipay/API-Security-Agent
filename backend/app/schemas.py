@@ -184,6 +184,7 @@ class ScanLaunchRequest(BaseModel):
     collection_id: int | None = None
     security_categories: list[str] = Field(default_factory=list)
     approved: bool = False
+    recording_session_id: int | None = None
 
 
 class ScanJobOut(BaseModel):
@@ -193,6 +194,7 @@ class ScanJobOut(BaseModel):
     release_version: str
     module_filter: str | None
     environment_id: int
+    recording_session_id: int | None
     auth_profile_id: int | None
     scan_mode: str
     status: str
@@ -287,5 +289,120 @@ class AuditLogOut(BaseModel):
     resource_id: str
     details: dict[str, Any]
     created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class RecordingSessionStart(BaseModel):
+    application_url: str
+    application_name: str = ""
+    environment: str = "QA"
+    consent_confirmed: bool = False
+    authorized_scope_confirmed: bool = False
+
+
+class RecordedPageInput(BaseModel):
+    page_name: str
+    module_name: str = "Unassigned"
+    url: str
+    title: str = ""
+    navigation_event: str = "page-load"
+
+
+class RecordedApiInput(BaseModel):
+    api_name: str
+    endpoint: str
+    method: str = "GET"
+    request_headers: dict[str, Any] = Field(default_factory=dict)
+    query_params: list[Any] = Field(default_factory=list)
+    request_payload: dict[str, Any] = Field(default_factory=dict)
+    response_status: int | None = None
+    response_headers: dict[str, Any] = Field(default_factory=dict)
+    response_schema: dict[str, Any] = Field(default_factory=dict)
+    authentication: str = "Unknown"
+    source_page: str = ""
+    source_page_ids: list[int] = Field(default_factory=list)
+
+
+class RecordingCaptureInput(BaseModel):
+    pages: list[RecordedPageInput] = Field(default_factory=list)
+    apis: list[RecordedApiInput] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    capture_limitations: list[str] = Field(default_factory=list)
+
+
+class RecordingSessionScanRequest(BaseModel):
+    scan_mode: str = "passive"
+    approved: bool = False
+    security_categories: list[str] = Field(default_factory=list)
+
+
+class RecordingBrowserStatus(BaseModel):
+    status: str
+    errors: list[str] = Field(default_factory=list)
+    capture_limitations: list[str] = Field(default_factory=list)
+
+
+class RecordingSessionOut(BaseModel):
+    id: int
+    recording_code: str
+    application_name: str
+    target_url: str
+    environment: str
+    status: str
+    started_by: str
+    stopped_by: str | None
+    started_at: datetime
+    stopped_at: datetime | None
+    consent_confirmed: bool
+    authorized_scope_confirmed: bool
+    errors: list[str]
+    capture_limitations: list[str]
+    environment_id: int | None
+    collection_import_id: int | None
+    created_at: datetime
+    pages_count: int = 0
+    apis_count: int = 0
+
+    model_config = {"from_attributes": True}
+
+
+class RecordedPageOut(BaseModel):
+    id: int
+    page_code: str
+    session_id: int
+    page_name: str
+    module_id: str
+    module_name: str
+    url: str
+    title: str
+    navigation_event: str
+    discovered_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class RecordedPageUpdate(BaseModel):
+    module_name: str
+
+
+class RecordedApiOut(BaseModel):
+    id: int
+    api_code: str
+    session_id: int
+    endpoint_id: int | None
+    api_name: str
+    endpoint: str
+    method: str
+    request_headers: dict[str, Any]
+    query_params: list[Any]
+    request_payload: dict[str, Any]
+    response_status: int | None
+    response_headers: dict[str, Any]
+    response_schema: dict[str, Any]
+    authentication: str
+    source_page: str
+    timestamp: datetime
+    page_ids: list[int] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}

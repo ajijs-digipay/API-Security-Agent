@@ -25,13 +25,16 @@ import type {
   DocComparison,
   EnvironmentConfig,
   HealthStatus,
+  RecordedApi,
+  RecordedPage,
+  RecordingSession,
   ScanJob,
   SecurityTestCase,
   UserRole,
   VulnerabilityFinding,
 } from './types';
 
-type Tab = 'dashboard' | 'import' | 'endpoints' | 'auth' | 'tests' | 'scanner' | 'findings' | 'reports';
+type Tab = 'dashboard' | 'import' | 'endpoints' | 'auth' | 'tests' | 'recording' | 'scanner' | 'findings' | 'reports';
 
 const ROLES: UserRole[] = ['QA Lead', 'QA Engineer', 'Developer', 'Technical Lead', 'Administrator'];
 const LIFECYCLE_STATES = [
@@ -53,6 +56,11 @@ export default function App() {
   const [testCases, setTestCases] = useState<SecurityTestCase[]>([]);
   const [scans, setScans] = useState<ScanJob[]>([]);
   const [findings, setFindings] = useState<VulnerabilityFinding[]>([]);
+  const [recordingSessions, setRecordingSessions] = useState<RecordingSession[]>([]);
+  const [recordingSession, setRecordingSession] = useState<RecordingSession | null>(null);
+  const [recordingScan, setRecordingScan] = useState<ScanJob | null>(null);
+  const [recordedPages, setRecordedPages] = useState<RecordedPage[]>([]);
+  const [recordedApis, setRecordedApis] = useState<RecordedApi[]>([]);
 
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -113,6 +121,12 @@ export default function App() {
     'Business Logic',
   ]);
 
+  // Web Application Recording state
+  const [recordingUrl, setRecordingUrl] = useState('');
+  const [recordingName, setRecordingName] = useState('');
+  const [recordingEnvironment, setRecordingEnvironment] = useState<'Development' | 'QA' | 'UAT' | 'PROD'>('QA');
+  const [recordingConsent, setRecordingConsent] = useState(false);
+
   // New Env / Auth forms
   const [envName, setEnvName] = useState('');
   const [envUrl, setEnvUrl] = useState('http://127.0.0.1:8010');
@@ -140,7 +154,7 @@ export default function App() {
       if (dashScanStatus) dashQs.set('scan_status', dashScanStatus);
       if (dashDate) dashQs.set('from_date', dashDate);
 
-      const [h, d, imps, comp, eps, envs, auths, mappings, tcs, scs, fnds] = await Promise.all([
+      const [h, d, imps, comp, eps, envs, auths, mappings, tcs, scs, fnds, recordings] = await Promise.all([
         apiFetch<HealthStatus>('/health'),
         apiFetch<DashboardData>(`/dashboard?${dashQs.toString()}`),
         apiFetch<CollectionImport[]>('/imports'),
@@ -152,6 +166,7 @@ export default function App() {
         apiFetch<SecurityTestCase[]>('/test-cases'),
         apiFetch<ScanJob[]>('/scans'),
         apiFetch<VulnerabilityFinding[]>('/findings'),
+        apiFetch<RecordingSession[]>('/recording-sessions'),
       ]);
       setHealth(h);
       setDashboard(d);
@@ -166,6 +181,7 @@ export default function App() {
       setTestCases(tcs);
       setScans(scs);
       setFindings(fnds);
+      setRecordingSessions(recordings);
       if (selectedFinding) {
         const updated = fnds.find((f) => f.id === selectedFinding.id);
         if (updated) setSelectedFinding(updated);
@@ -276,6 +292,113 @@ export default function App() {
       notify('err', (e as Error).message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const loadRecordingDetails = async (sessionId: number) => {
+    const [session, pages, apis] = await Promise.all([
+      apiFetch<RecordingSession>(`/recording-sessions/${sessionId}`),
+      apiFetch<RecordedPage[]>(`/recording-sessions/${sessionId}/pages`),
+      apiFetch<RecordedApi[]>(`/recording-sessions/${sessionId}/apis`),
+    ]);
+    setRecordingSession(session);
+    setRecordedPages(pages);
+    setRecordedApis(apis);
+  };
+
+  const handleStartRecording = async () => {
+    if (!recordingConsent) {
+      notify('err', 'Confirm recording consent and authorized scope before starting.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const session = await apiFetch<RecordingSession>('/recording-sessions', {
+        method: 'POST',
+        body: JSON.stringify({
+          application_url: recordingUrl,
+          application_name: recordingName,
+          environment: recordingEnvironment,
+          consent_confirmed: true,
+          authorized_scope_confirmed: true,
+        }),
+      });
+      setRecordingSession(session);
+      setRecordedPages([]);
+      setRecordedApis([]);
+      notify('ok', `Recording ${session.recording_code} started in a controlled browser. Navigate only within the authorized target.`);
+      await refreshAll();
+    } catch (e) {
+      notify('err', (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStopRecording = async () => {
+    if (!recordingSession) return;
+    setBusy(true);
+    try {
+      const stopped = await apiFetch<RecordingSession>(`/recording-sessions/${recordingSession.id}/stop`, {
+        method: 'POST',
+      });
+      setRecordingSession(stopped);
+      await loadRecordingDetails(stopped.id);
+      await refreshAll();
+      notify('ok', `Recording ${stopped.recording_code} stopped.`);
+    } catch (e) {
+      notify('err', (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecordingScan = async () => {
+    if (!recordingSession) return;
+    setBusy(true);
+    try {
+      const scan = await apiFetch<ScanJob>(`/recording-sessions/${recordingSession.id}/scan`, {
+        method: 'POST',
+        body: JSON.stringify({
+          scan_mode: 'passive',
+          approved: false,
+          security_categories: scanCategories,
+        }),
+      });
+      setRecordingScan(scan);
+      notify('ok', `Passive scan ${scan.scan_code} started for the approved recording scope.`);
+      await refreshAll();
+    } catch (e) {
+      notify('err', (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (recordingSession?.status !== 'Recording') return;
+    const interval = setInterval(() => {
+      loadRecordingDetails(recordingSession.id).catch(() => undefined);
+    }, 2000);
+    return () => clearInterval(interval);
+  }, [recordingSession?.id, recordingSession?.status]);
+
+  const handleExportRecordingReport = async (fmt: 'pdf' | 'docx') => {
+    if (!recordingScan) return;
+    try {
+      const res = await fetch(`/api/scans/${recordingScan.id}/export?fmt=${fmt}`, {
+        headers: getActorHeaders(),
+      });
+      if (!res.ok) throw new Error(`Failed to export ${fmt.toUpperCase()} report`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `${recordingScan.scan_code}_security_report.${fmt}`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      notify('err', (e as Error).message);
     }
   };
 
@@ -443,6 +566,7 @@ export default function App() {
     { id: 'endpoints', label: 'API Inventory', icon: <FileCode2 size={16} /> },
     { id: 'auth', label: 'Auth & Environments', icon: <KeyRound size={16} /> },
     { id: 'tests', label: 'AI Test Cases', icon: <Sparkles size={16} /> },
+    { id: 'recording', label: 'Web Application Recording', icon: <Activity size={16} /> },
     { id: 'scanner', label: 'Security Scanner', icon: <Play size={16} /> },
     { id: 'findings', label: 'Findings & Retest', icon: <AlertTriangle size={16} /> },
     { id: 'reports', label: 'Reports & Jenkins', icon: <Download size={16} /> },
@@ -758,8 +882,11 @@ export default function App() {
                 <input required placeholder="Environment name (e.g. UAT Payment Gateway)" value={envName} onChange={(e) => setEnvName(e.target.value)} />
                 <input required placeholder="Base URL" value={envUrl} onChange={(e) => setEnvUrl(e.target.value)} />
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <select value={envType} onChange={(e) => setEnvType(e.target.value)}>
-                    <option value="QA">QA</option><option value="UAT">UAT</option><option value="Staging">Staging</option><option value="Production">Production</option>
+                  <select value={envType} onChange={(e) => {
+                    setEnvType(e.target.value);
+                    if (e.target.value === 'PROD') setEnvIsProd(true);
+                  }}>
+                    <option value="QA">QA</option><option value="UAT">UAT</option><option value="Staging">Staging</option><option value="Production">Production</option><option value="PROD">PROD</option>
                   </select>
                   <input type="number" min={1} max={50} value={envRps} onChange={(e) => setEnvRps(Number(e.target.value))} title="Rate limit RPS" />
                   <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
@@ -945,6 +1072,128 @@ export default function App() {
               </div>
             )}
           </div>
+        )}
+
+        {tab === 'recording' && (
+          <>
+            <div className="card">
+              <h3 style={{ marginTop: 0 }}>Web Application Recording</h3>
+              <div className="banner-ok">
+                Browser navigation and network activity are recorded only within the authorized target.
+                Never enter real credentials or perform financial transactions in this recording session.
+              </div>
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 12 }}>
+                <input
+                  value={recordingUrl}
+                  onChange={(e) => setRecordingUrl(e.target.value)}
+                  placeholder="https://authorized-application.example"
+                  style={{ minWidth: 320 }}
+                />
+                <input
+                  value={recordingName}
+                  onChange={(e) => setRecordingName(e.target.value)}
+                  placeholder="Application name (optional)"
+                />
+                <select value={recordingEnvironment} onChange={(e) => setRecordingEnvironment(e.target.value as 'Development' | 'QA' | 'UAT' | 'PROD')}>
+                  <option>Development</option>
+                  <option>QA</option>
+                  <option>UAT</option>
+                  <option>PROD</option>
+                </select>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input type="checkbox" checked={recordingConsent} onChange={(e) => setRecordingConsent(e.target.checked)} />
+                  I have permission to record this target
+                </label>
+                <button className="btn btn-primary" onClick={handleStartRecording} disabled={busy || recordingSession?.status === 'Recording'}>
+                  <Play size={15} /> Record
+                </button>
+                <button className="btn" onClick={handleStopRecording} disabled={busy || recordingSession?.status !== 'Recording'}>
+                  <Square size={15} /> STOP
+                </button>
+              </div>
+              {recordingSession && (
+                <div className="grid-2" style={{ marginTop: 16 }}>
+                  <div><strong>Session:</strong> {recordingSession.recording_code}</div>
+                  <div><strong>Status:</strong> {recordingSession.status}</div>
+                  <div><strong>Pages:</strong> {recordingSession.pages_count}</div>
+                  <div><strong>APIs:</strong> {recordingSession.apis_count}</div>
+                </div>
+              )}
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <h3>Recorded Pages</h3>
+                <table className="table">
+                  <thead><tr><th>Page / Module</th><th>URL</th></tr></thead>
+                  <tbody>
+                    {recordedPages.map((page) => (
+                      <tr key={page.id}>
+                        <td>{page.page_name}<br /><small>{page.module_name}</small></td>
+                        <td>{page.url}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="card">
+                <h3>Discovered APIs</h3>
+                <table className="table">
+                  <thead><tr><th>Method</th><th>Endpoint</th><th>Source Page</th></tr></thead>
+                  <tbody>
+                    {recordedApis.map((api) => (
+                      <tr key={api.id}>
+                        <td>{api.method}</td>
+                        <td>{api.endpoint}</td>
+                        <td>{api.source_page || 'Unassigned'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="card">
+              <button
+                className="btn btn-primary"
+                onClick={handleRecordingScan}
+                disabled={busy || recordingSession?.status !== 'Stopped' || recordedApis.length === 0}
+              >
+                <Play size={15} /> Start Passive Security Scan
+              </button>
+              <div style={{ marginTop: 10, color: 'var(--muted)' }}>
+                The scan requires a stopped recording and a recorded API inventory. Active scanning requires explicit approval in the scanner tab.
+              </div>
+              {recordingScan && (
+                <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+                  <button className="btn" onClick={() => handleExportRecordingReport('pdf')}>
+                    <Download size={15} /> Export PDF
+                  </button>
+                  <button className="btn" onClick={() => handleExportRecordingReport('docx')}>
+                    <Download size={15} /> Export Word
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="card">
+              <h3>Previous Recording Sessions</h3>
+              <table className="table">
+                <thead><tr><th>Session</th><th>Application</th><th>Environment</th><th>Status</th><th>Pages / APIs</th></tr></thead>
+                <tbody>
+                  {recordingSessions.map((session) => (
+                    <tr key={session.id}>
+                      <td><button className="btn" onClick={() => loadRecordingDetails(session.id)}>{session.recording_code}</button></td>
+                      <td>{session.application_name}</td>
+                      <td>{session.environment}</td>
+                      <td>{session.status}</td>
+                      <td>{session.pages_count} / {session.apis_count}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
 
         {tab === 'scanner' && (

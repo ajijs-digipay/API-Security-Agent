@@ -18,17 +18,17 @@ USER_ROLES = {
 
 ROLE_PERMISSIONS: dict[str, set[str]] = {
     "Administrator": {
-        "env:write", "auth:write", "import:write", "testcase:generate",
+        "env:write", "auth:write", "import:write", "record:write", "testcase:generate",
         "scan:approve", "scan:run", "scan:cancel", "finding:validate",
         "finding:lifecycle", "retest:run", "report:export", "audit:read",
     },
     "QA Lead": {
-        "env:write", "auth:write", "import:write", "testcase:generate",
+        "env:write", "auth:write", "import:write", "record:write", "testcase:generate",
         "scan:approve", "scan:run", "scan:cancel", "finding:validate",
         "finding:lifecycle", "retest:run", "report:export", "audit:read",
     },
     "QA Engineer": {
-        "import:write", "testcase:generate", "scan:run", "scan:cancel",
+        "import:write", "record:write", "testcase:generate", "scan:run", "scan:cancel",
         "finding:validate", "finding:lifecycle", "retest:run", "report:export",
     },
     "Technical Lead": {

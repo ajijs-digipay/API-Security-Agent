@@ -452,16 +452,21 @@ def export_test_cases_pdf(test_cases: list[SecurityTestCase]) -> bytes:
 
 
 def export_scan_pdf(scan: Any, findings: list[Any], env: Any) -> bytes:
+    summary = scan.approval_summary or {}
     lines = [
         "DigiPay API Security Agent - Security Scan Report",
         f"Scan: {scan.scan_code}",
         f"Project: {scan.project_name} | Release: {scan.release_version}",
         f"Environment: {env.name} | Status: {scan.status}",
+        f"Recording Session: {summary.get('recording_code', 'N/A')}",
+        f"Recorded Pages / Modules / APIs: {summary.get('pages_discovered', 0)} / "
+        f"{summary.get('modules_discovered', 0)} / {summary.get('apis_discovered', 0)}",
         f"APIs Scanned: {len(scan.endpoint_ids)} | Checks: {scan.completed_checks}",
         f"Findings: {len(findings)}",
         "",
         "Executive Summary",
         "The result is not proof of an insecure application where no finding is detected.",
+        "Assessment limitations and uncovered functionality must be reviewed before remediation decisions.",
         "",
         "Detailed Findings",
     ]
@@ -505,14 +510,19 @@ def export_scan_pdf(scan: Any, findings: list[Any], env: Any) -> bytes:
 
 
 def export_scan_docx(scan: Any, findings: list[Any], env: Any) -> bytes:
+    summary = scan.approval_summary or {}
     paragraphs = [
         "DigiPay API Security Agent - Security Scan Report",
         f"Scan: {scan.scan_code}",
         f"Project: {scan.project_name} | Release: {scan.release_version}",
         f"Environment: {env.name}",
+        f"Recording Session: {summary.get('recording_code', 'N/A')}",
+        f"Recorded Pages / Modules / APIs: {summary.get('pages_discovered', 0)} / "
+        f"{summary.get('modules_discovered', 0)} / {summary.get('apis_discovered', 0)}",
         f"Status: {scan.status} | APIs Scanned: {len(scan.endpoint_ids)} | Checks: {scan.completed_checks}",
         "Executive Summary",
         "No finding should not be interpreted as proof that the API is secure.",
+        "Assessment limitations and uncovered functionality must be reviewed before remediation decisions.",
         "Detailed Findings",
     ]
     for finding in findings:

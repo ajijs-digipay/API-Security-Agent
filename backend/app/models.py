@@ -74,6 +74,96 @@ class CollectionImport(Base):
     endpoints: Mapped[list["ApiEndpoint"]] = relationship(back_populates="collection_import", cascade="all, delete-orphan")
 
 
+class RecordingSession(Base):
+    __tablename__ = "recording_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    recording_code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    application_name: Mapped[str] = mapped_column(String(120), default="")
+    target_url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    environment: Mapped[str] = mapped_column(String(40), default="QA")
+    status: Mapped[str] = mapped_column(String(40), default="Recording")
+    started_by: Mapped[str] = mapped_column(String(120), nullable=False)
+    stopped_by: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    stopped_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    consent_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    authorized_scope_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    errors: Mapped[list] = mapped_column(JSON, default=list)
+    capture_limitations: Mapped[list] = mapped_column(JSON, default=list)
+    environment_id: Mapped[int | None] = mapped_column(ForeignKey("environments.id", ondelete="SET NULL"), nullable=True)
+    collection_import_id: Mapped[int | None] = mapped_column(ForeignKey("collection_imports.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    pages: Mapped[list["RecordedPage"]] = relationship(back_populates="session", cascade="all, delete-orphan")
+    apis: Mapped[list["RecordedApi"]] = relationship(back_populates="session", cascade="all, delete-orphan")
+
+    @property
+    def pages_count(self) -> int:
+        return len(self.pages)
+
+    @property
+    def apis_count(self) -> int:
+        return len(self.apis)
+
+
+class RecordedPage(Base):
+    __tablename__ = "recorded_pages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    page_code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    session_id: Mapped[int] = mapped_column(ForeignKey("recording_sessions.id", ondelete="CASCADE"), nullable=False)
+    page_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    module_id: Mapped[str] = mapped_column(String(40), default="MOD-UNASSIGNED")
+    module_name: Mapped[str] = mapped_column(String(120), default="Unassigned")
+    url: Mapped[str] = mapped_column(String(1000), nullable=False)
+    title: Mapped[str] = mapped_column(String(240), default="")
+    navigation_event: Mapped[str] = mapped_column(String(80), default="page-load")
+    discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    session: Mapped["RecordingSession"] = relationship(back_populates="pages")
+    api_links: Mapped[list["RecordedApiPage"]] = relationship(back_populates="page", cascade="all, delete-orphan")
+
+
+class RecordedApi(Base):
+    __tablename__ = "recorded_apis"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    api_code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False)
+    session_id: Mapped[int] = mapped_column(ForeignKey("recording_sessions.id", ondelete="CASCADE"), nullable=False)
+    endpoint_id: Mapped[int | None] = mapped_column(ForeignKey("api_endpoints.id", ondelete="SET NULL"), nullable=True)
+    api_name: Mapped[str] = mapped_column(String(240), nullable=False)
+    endpoint: Mapped[str] = mapped_column(String(1000), nullable=False)
+    method: Mapped[str] = mapped_column(String(16), nullable=False)
+    request_headers: Mapped[dict] = mapped_column(JSON, default=dict)
+    query_params: Mapped[list] = mapped_column(JSON, default=list)
+    request_payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    response_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    response_headers: Mapped[dict] = mapped_column(JSON, default=dict)
+    response_schema: Mapped[dict] = mapped_column(JSON, default=dict)
+    authentication: Mapped[str] = mapped_column(String(80), default="Unknown")
+    source_page: Mapped[str] = mapped_column(String(1000), default="")
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    session: Mapped["RecordingSession"] = relationship(back_populates="apis")
+    page_links: Mapped[list["RecordedApiPage"]] = relationship(back_populates="api", cascade="all, delete-orphan")
+
+    @property
+    def page_ids(self) -> list[int]:
+        return [link.page_id for link in self.page_links]
+
+
+class RecordedApiPage(Base):
+    __tablename__ = "recorded_api_pages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    api_id: Mapped[int] = mapped_column(ForeignKey("recorded_apis.id", ondelete="CASCADE"), nullable=False)
+    page_id: Mapped[int] = mapped_column(ForeignKey("recorded_pages.id", ondelete="CASCADE"), nullable=False)
+
+    api: Mapped["RecordedApi"] = relationship(back_populates="page_links")
+    page: Mapped["RecordedPage"] = relationship(back_populates="api_links")
+
+
 class ApiEndpoint(Base):
     __tablename__ = "api_endpoints"
 
@@ -152,6 +242,7 @@ class ScanJob(Base):
     release_version: Mapped[str] = mapped_column(String(60), default="v1.0.0")
     module_filter: Mapped[str | None] = mapped_column(String(40), nullable=True)
     environment_id: Mapped[int] = mapped_column(ForeignKey("environments.id"), nullable=False)
+    recording_session_id: Mapped[int | None] = mapped_column(ForeignKey("recording_sessions.id", ondelete="SET NULL"), nullable=True)
     auth_profile_id: Mapped[int | None] = mapped_column(ForeignKey("auth_profiles.id"), nullable=True)
     scan_mode: Mapped[str] = mapped_column(String(20), default="active")  # passive, active
     status: Mapped[str] = mapped_column(String(40), default="Queued")  # Queued, Running, Completed, Failed, Cancelled

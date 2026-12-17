@@ -1,8 +1,12 @@
 import threading
 import uuid
+import ipaddress
+import hashlib
+import socket
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
@@ -17,6 +21,10 @@ from .models import (
     AuthProfile,
     CollectionImport,
     EnvironmentConfig,
+    RecordedApi,
+    RecordedApiPage,
+    RecordedPage,
+    RecordingSession,
     ScanJob,
     SecurityTestCase,
     VulnerabilityFinding,
@@ -38,15 +46,25 @@ from .schemas import (
     SecurityTestCaseOut,
     TestCaseGenerateRequest,
     TestCaseUpdateRequest,
+    RecordedApiOut,
+    RecordedPageOut,
+    RecordedPageUpdate,
+    RecordingCaptureInput,
+    RecordingBrowserStatus,
+    RecordingSessionScanRequest,
+    RecordingSessionOut,
+    RecordingSessionStart,
 )
 from .security_utils import (
     ActorContext,
     encrypt_secret,
     get_actor,
     mask_secret,
+    mask_dict,
     require_permission,
 )
 from .services.ai_engine import generate_test_cases_for_endpoint
+from .services.browser_recorder import _redact_url, browser_recording_manager
 from .services.parsers import (
     compare_postman_and_openapi,
     parse_openapi_spec,
@@ -118,10 +136,22 @@ def _ensure_collection_import_columns() -> None:
             "endpoint_ids": "JSON NOT NULL DEFAULT '[]'",
             "security_categories": "JSON NOT NULL DEFAULT '[]'",
             "approval_summary": "JSON NOT NULL DEFAULT '{}'",
+            "recording_session_id": "INTEGER",
         }
         for column, ddl in scan_additions.items():
             if scan_existing and column not in scan_existing:
                 conn.execute(text(f"ALTER TABLE scan_jobs ADD COLUMN {column} {ddl}"))
+
+        recording_existing = {
+            row[1]
+            for row in conn.execute(text("PRAGMA table_info(recording_sessions)")).fetchall()
+        } if settings.database_url.startswith("sqlite") else set()
+        recording_additions = {
+            "environment_id": "INTEGER",
+        }
+        for column, ddl in recording_additions.items():
+            if recording_existing and column not in recording_existing:
+                conn.execute(text(f"ALTER TABLE recording_sessions ADD COLUMN {column} {ddl}"))
 
         tc_existing = {
             row[1]
@@ -785,6 +815,427 @@ def export_test_cases(
     )
 
 
+# ---------- Web Application Recording (CR-09) ----------
+def _validate_recording_url(raw_url: str) -> str:
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Application URL must be a valid HTTP or HTTPS URL.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Application URL must not contain embedded credentials.")
+    host = parsed.hostname.lower()
+    if host == "localhost" or host.endswith(".localhost"):
+        raise HTTPException(status_code=400, detail="Localhost recording is not permitted.")
+    try:
+        resolved_addresses = {
+            ipaddress.ip_address(item[4][0])
+            for item in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+        }
+    except (socket.gaierror, OSError) as exc:
+        raise HTTPException(status_code=400, detail="Application hostname could not be resolved.") from exc
+    if not resolved_addresses:
+        raise HTTPException(status_code=400, detail="Application hostname did not resolve to an address.")
+    if any(
+        address.is_private or address.is_loopback or address.is_link_local
+        or address.is_multicast or address.is_reserved or address.is_unspecified
+        for address in resolved_addresses
+    ):
+        raise HTTPException(status_code=400, detail="Private or internal network targets are not permitted.")
+    if host in ("169.254.169.254", "metadata.google.internal"):
+        raise HTTPException(status_code=400, detail="Cloud metadata endpoints are prohibited.")
+    return raw_url
+
+
+def _recording_session_out(session: RecordingSession) -> dict[str, Any]:
+    return {
+        "id": session.id,
+        "recording_code": session.recording_code,
+        "application_name": session.application_name,
+        "target_url": session.target_url,
+        "environment": session.environment,
+        "status": session.status,
+        "started_by": session.started_by,
+        "stopped_by": session.stopped_by,
+        "started_at": session.started_at,
+        "stopped_at": session.stopped_at,
+        "consent_confirmed": session.consent_confirmed,
+        "authorized_scope_confirmed": session.authorized_scope_confirmed,
+        "errors": session.errors,
+        "capture_limitations": session.capture_limitations,
+        "environment_id": session.environment_id,
+        "collection_import_id": session.collection_import_id,
+        "created_at": session.created_at,
+        "pages_count": len(session.pages),
+        "apis_count": len(session.apis),
+    }
+
+
+@app.post("/api/recording-sessions", response_model=RecordingSessionOut)
+def start_recording_session(
+    payload: RecordingSessionStart,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("record:write")),
+):
+    if not payload.consent_confirmed or not payload.authorized_scope_confirmed:
+        raise HTTPException(status_code=403, detail="Recording requires consent and authorized-scope confirmation.")
+    if payload.environment not in ("Development", "QA", "UAT", "PROD"):
+        raise HTTPException(status_code=400, detail="Environment must be Development, QA, UAT, or PROD.")
+    target_url = _validate_recording_url(payload.application_url)
+    parsed = urlparse(target_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+
+    env = db.query(EnvironmentConfig).filter(
+        EnvironmentConfig.base_url == origin,
+        EnvironmentConfig.env_type == payload.environment,
+    ).first()
+    if env and payload.environment == "PROD" and not env.is_production:
+        env.is_production = True
+        env.prod_approved = False
+    if not env:
+        env = EnvironmentConfig(
+            name=f"{payload.application_name or parsed.hostname or 'Web Application'} {payload.environment} Recording",
+            base_url=origin,
+            env_type=payload.environment,
+            is_authorized=True,
+            is_production=payload.environment == "PROD",
+            rate_limit_rps=5,
+            max_concurrency=2,
+            max_requests_per_scan=100,
+            request_timeout_sec=10.0,
+            excluded_patterns=["/payout/execute", "/transfer/confirm"],
+        )
+        db.add(env)
+        db.flush()
+
+    recording_code = f"REC-{uuid.uuid4().hex[:10].upper()}"
+    imp = CollectionImport(
+        project_name=payload.application_name or parsed.hostname or "Web Application",
+        release_version="Recorded",
+        source_type="browser",
+        source_name=f"Browser Recording {recording_code}",
+        format_version="CR-09",
+        total_endpoints=0,
+        collection_variables={},
+        warnings=[],
+        sync_status="Recording",
+        collection_key=f"browser:{recording_code.lower()}",
+        collection_version_id=f"REC-{uuid.uuid4().hex[:12].upper()}",
+        imported_by=actor.username,
+    )
+    db.add(imp)
+    db.flush()
+    session = RecordingSession(
+        recording_code=recording_code,
+        application_name=payload.application_name or parsed.hostname or "Web Application",
+        target_url=_redact_url(target_url),
+        environment=payload.environment,
+        status="Recording",
+        started_by=actor.username,
+        consent_confirmed=True,
+        authorized_scope_confirmed=True,
+        environment_id=env.id,
+        collection_import_id=imp.id,
+    )
+    db.add(session)
+    db.flush()
+    _log_audit(db, actor, "start_recording", "recording_session", session.recording_code, {
+        "target_url": target_url,
+        "environment": payload.environment,
+    })
+    db.commit()
+    db.refresh(session)
+    browser_recording_manager.start(
+        session.id,
+        target_url,
+        settings.recording_capture_base_url,
+        actor.username,
+        actor.role,
+    )
+    return _recording_session_out(session)
+
+
+@app.get("/api/recording-sessions", response_model=list[RecordingSessionOut])
+def list_recording_sessions(db: Session = Depends(get_db)):
+    sessions = db.query(RecordingSession).order_by(RecordingSession.id.desc()).all()
+    return [_recording_session_out(session) for session in sessions]
+
+
+@app.get("/api/recording-sessions/{session_id}", response_model=RecordingSessionOut)
+def get_recording_session(session_id: int, db: Session = Depends(get_db)):
+    session = db.query(RecordingSession).filter(RecordingSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Recording session not found.")
+    return _recording_session_out(session)
+
+
+@app.patch("/api/recording-sessions/{session_id}/browser-status")
+def update_recording_browser_status(
+    session_id: int,
+    payload: RecordingBrowserStatus,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("record:write")),
+):
+    session = db.query(RecordingSession).filter(RecordingSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Recording session not found.")
+    if payload.status not in ("Recording", "Failed"):
+        raise HTTPException(status_code=400, detail="Browser status must be Recording or Failed.")
+    session.status = payload.status
+    if payload.status == "Failed":
+        session.stopped_at = datetime.now(timezone.utc)
+    session.errors = list(dict.fromkeys([*session.errors, *payload.errors]))
+    session.capture_limitations = list(dict.fromkeys([
+        *session.capture_limitations,
+        *payload.capture_limitations,
+    ]))
+    _log_audit(db, actor, "browser_recording_status", "recording_session", session.recording_code, {
+        "status": payload.status,
+        "errors": payload.errors,
+    })
+    db.commit()
+    db.refresh(session)
+    return _recording_session_out(session)
+
+
+@app.post("/api/recording-sessions/{session_id}/capture")
+def capture_recording_data(
+    session_id: int,
+    payload: RecordingCaptureInput,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("record:write")),
+):
+    session = db.query(RecordingSession).filter(RecordingSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Recording session not found.")
+    if session.status != "Recording":
+        raise HTTPException(status_code=409, detail="Recording session is not active.")
+
+    page_map: dict[str, RecordedPage] = {
+        page.url: page for page in session.pages
+    }
+    for item in payload.pages:
+        page = page_map.get(item.url)
+        if not page:
+            module_name = item.module_name.strip() or "Unassigned"
+            module_id = "MOD-UNASSIGNED" if module_name == "Unassigned" else (
+                f"MOD-{hashlib.sha256(module_name.lower().encode()).hexdigest()[:8].upper()}"
+            )
+            page = RecordedPage(
+                page_code=f"PAGE-{uuid.uuid4().hex[:8].upper()}",
+                session_id=session.id,
+                page_name=item.page_name or item.title or urlparse(item.url).path or "Unassigned Page",
+                module_id=module_id,
+                module_name=module_name,
+                url=item.url,
+                title=item.title,
+                navigation_event=item.navigation_event,
+            )
+            db.add(page)
+            session.pages.append(page)
+            db.flush()
+            page_map[item.url] = page
+
+    api_map: dict[tuple[str, str], RecordedApi] = {
+        (api.method.upper(), api.endpoint): api for api in session.apis
+    }
+    imp = db.query(CollectionImport).filter(CollectionImport.id == session.collection_import_id).first()
+    if not imp:
+        raise HTTPException(status_code=409, detail="Recording session inventory is unavailable.")
+    for item in payload.apis:
+        key = (item.method.upper(), item.endpoint)
+        api = api_map.get(key)
+        if not api:
+            api = RecordedApi(
+                api_code=f"API-{uuid.uuid4().hex[:8].upper()}",
+                session_id=session.id,
+                api_name=item.api_name,
+                endpoint=item.endpoint,
+                method=item.method.upper(),
+                request_headers=mask_dict(item.request_headers),
+                query_params=mask_dict(item.query_params),
+                request_payload=mask_dict(item.request_payload),
+                response_status=item.response_status,
+                response_headers=mask_dict(item.response_headers),
+                response_schema=mask_dict(item.response_schema),
+                authentication=item.authentication,
+                source_page=item.source_page,
+            )
+            db.add(api)
+            session.apis.append(api)
+            db.flush()
+            api_map[key] = api
+
+            source_page = next((p for p in session.pages if p.url == item.source_page), None)
+            module_name = source_page.module_name if source_page else "Unassigned"
+            module_id = source_page.module_id if source_page else "MOD-UNASSIGNED"
+            parsed = urlparse(item.endpoint)
+            ep = ApiEndpoint(
+                endpoint_code=f"EP-{uuid.uuid4().hex[:6].upper()}",
+                import_id=imp.id,
+                project_name=session.application_name,
+                release_version="Recorded",
+                module_id=module_id,
+                module_name=module_name,
+                folder_name="Browser Recording",
+                api_name=item.api_name,
+                method=item.method.upper(),
+                url=item.endpoint,
+                path_template=parsed.path or "/",
+                auth_type=item.authentication,
+                request_type="JSON",
+                headers=mask_dict(item.request_headers),
+                query_params=mask_dict(item.query_params),
+                path_params=[],
+                request_body=mask_dict(item.request_payload),
+                response_schemas=mask_dict(item.response_schema),
+                examples=[],
+            )
+            db.add(ep)
+            db.flush()
+            api.endpoint_id = ep.id
+            imp.total_endpoints = db.query(ApiEndpoint).filter(ApiEndpoint.import_id == imp.id).count()
+        else:
+            api.request_headers = mask_dict(item.request_headers)
+            api.query_params = mask_dict(item.query_params)
+            api.request_payload = mask_dict(item.request_payload)
+            api.response_status = item.response_status
+            api.response_headers = mask_dict(item.response_headers)
+            api.response_schema = mask_dict(item.response_schema)
+            api.authentication = item.authentication
+            if item.source_page:
+                api.source_page = item.source_page
+            if api.endpoint_id:
+                endpoint = db.query(ApiEndpoint).filter(ApiEndpoint.id == api.endpoint_id).first()
+                if endpoint:
+                    endpoint.headers = mask_dict(item.request_headers)
+                    endpoint.query_params = mask_dict(item.query_params)
+                    endpoint.request_body = mask_dict(item.request_payload)
+                    endpoint.response_schemas = mask_dict(item.response_schema)
+
+        valid_page_ids = {page.id for page in session.pages}
+        linked_ids = set(item.source_page_ids) & valid_page_ids
+        if item.source_page:
+            linked_ids.update(p.id for p in session.pages if p.url == item.source_page)
+        for page_id in linked_ids:
+            if not db.query(RecordedApiPage).filter(
+                RecordedApiPage.api_id == api.id,
+                RecordedApiPage.page_id == page_id,
+            ).first():
+                db.add(RecordedApiPage(api_id=api.id, page_id=page_id))
+
+    session.errors = list(dict.fromkeys([*session.errors, *payload.errors]))
+    session.capture_limitations = list(dict.fromkeys([
+        *session.capture_limitations,
+        *payload.capture_limitations,
+    ]))
+    _log_audit(db, actor, "capture_recording", "recording_session", session.recording_code, {
+        "pages": len(payload.pages),
+        "apis": len(payload.apis),
+    })
+    db.commit()
+    db.refresh(session)
+    return {
+        "session_id": session.id,
+        "pages_count": len(session.pages),
+        "apis_count": len(session.apis),
+        "status": session.status,
+    }
+
+
+@app.post("/api/recording-sessions/{session_id}/stop", response_model=RecordingSessionOut)
+def stop_recording_session(
+    session_id: int,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("record:write")),
+):
+    session = db.query(RecordingSession).filter(RecordingSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Recording session not found.")
+    if session.status == "Stopped":
+        return _recording_session_out(session)
+    browser_recording_manager.stop(session.id)
+    session.status = "Stopped"
+    session.stopped_by = actor.username
+    session.stopped_at = datetime.now(timezone.utc)
+    _log_audit(db, actor, "stop_recording", "recording_session", session.recording_code)
+    db.commit()
+    db.refresh(session)
+    return _recording_session_out(session)
+
+
+@app.get("/api/recording-sessions/{session_id}/pages", response_model=list[RecordedPageOut])
+def list_recorded_pages(session_id: int, db: Session = Depends(get_db)):
+    session = db.query(RecordingSession).filter(RecordingSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Recording session not found.")
+    return session.pages
+
+
+@app.patch("/api/recording-sessions/{session_id}/pages/{page_id}", response_model=RecordedPageOut)
+def update_recorded_page_module(
+    session_id: int,
+    page_id: int,
+    payload: RecordedPageUpdate,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("record:write")),
+):
+    page = db.query(RecordedPage).filter(
+        RecordedPage.id == page_id,
+        RecordedPage.session_id == session_id,
+    ).first()
+    if not page:
+        raise HTTPException(status_code=404, detail="Recorded page not found.")
+    module_name = payload.module_name.strip() or "Unassigned"
+    page.module_name = module_name
+    page.module_id = "MOD-UNASSIGNED" if module_name == "Unassigned" else (
+        f"MOD-{hashlib.sha256(module_name.lower().encode()).hexdigest()[:8].upper()}"
+    )
+    for link in page.api_links:
+        if link.api.endpoint_id:
+            endpoint = db.query(ApiEndpoint).filter(ApiEndpoint.id == link.api.endpoint_id).first()
+            if endpoint:
+                endpoint.module_id = page.module_id
+                endpoint.module_name = page.module_name
+    _log_audit(db, actor, "update_recorded_page_module", "recorded_page", str(page.id), {
+        "module_name": page.module_name,
+    })
+    db.commit()
+    db.refresh(page)
+    return page
+
+
+@app.get("/api/recording-sessions/{session_id}/apis", response_model=list[RecordedApiOut])
+def list_recorded_apis(session_id: int, db: Session = Depends(get_db)):
+    session = db.query(RecordingSession).filter(RecordingSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Recording session not found.")
+    return session.apis
+
+
+@app.post("/api/recording-sessions/{session_id}/scan", response_model=ScanJobOut)
+def launch_recording_session_scan(
+    session_id: int,
+    payload: RecordingSessionScanRequest,
+    db: Session = Depends(get_db),
+    actor: ActorContext = Depends(require_permission("scan:run")),
+):
+    session = db.query(RecordingSession).filter(RecordingSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Recording session not found.")
+    if session.status != "Stopped":
+        raise HTTPException(status_code=409, detail="Stop recording before starting a security scan.")
+    if not session.environment_id:
+        raise HTTPException(status_code=400, detail="Recording session has no target environment.")
+    launch = ScanLaunchRequest(
+        project_name=session.application_name,
+        environment_id=session.environment_id,
+        scan_mode=payload.scan_mode,
+        approved=payload.approved,
+        security_categories=payload.security_categories,
+        recording_session_id=session.id,
+    )
+    return launch_scan(launch, sync=True, db=db, actor=actor)
+
+
 # ---------- Security Scans (FR-006, Section 9) ----------
 def _run_scan_background(scan_id: int):
     db = SessionLocal()
@@ -797,6 +1248,8 @@ def _run_scan_background(scan_id: int):
         q = db.query(ApiEndpoint)
         if scan.module_filter:
             q = q.filter(ApiEndpoint.module_id == scan.module_filter)
+        elif scan.endpoint_ids:
+            q = q.filter(ApiEndpoint.id.in_(scan.endpoint_ids))
         endpoints = q.all()
         run_security_scan(db, scan, env, auth, endpoints)
     finally:
@@ -817,7 +1270,7 @@ def launch_scan(
         raise HTTPException(status_code=404, detail="Target environment not found.")
     if not env.is_authorized:
         raise HTTPException(status_code=403, detail=f"Environment '{env.name}' is not authorized for scanning.")
-    if env.is_production and not env.prod_approved:
+    if env.is_production and payload.scan_mode == "active" and not env.prod_approved:
         raise HTTPException(
             status_code=403,
             detail="Production scanning blocked by safety control (Section 9.2): explicit QA Lead approval required.",
@@ -830,7 +1283,18 @@ def launch_scan(
             raise HTTPException(status_code=404, detail="Auth profile not found.")
 
     ep_q = db.query(ApiEndpoint)
-    if payload.endpoint_ids:
+    if payload.recording_session_id:
+        recording_session = db.query(RecordingSession).filter(
+            RecordingSession.id == payload.recording_session_id
+        ).first()
+        if not recording_session:
+            raise HTTPException(status_code=404, detail="Recording session not found.")
+        endpoint_ids = [api.endpoint_id for api in recording_session.apis if api.endpoint_id]
+        if endpoint_ids:
+            ep_q = ep_q.filter(ApiEndpoint.id.in_(endpoint_ids))
+        else:
+            ep_q = ep_q.filter(False)
+    elif payload.endpoint_ids:
         ep_q = ep_q.filter(ApiEndpoint.id.in_(payload.endpoint_ids))
     elif payload.module_filter:
         ep_q = ep_q.filter(ApiEndpoint.module_id == payload.module_filter)
@@ -861,12 +1325,30 @@ def launch_scan(
                 ))
     db.flush()
 
+    recording_summary: dict[str, Any] = {}
+    if payload.recording_session_id:
+        recording_session = db.query(RecordingSession).filter(
+            RecordingSession.id == payload.recording_session_id
+        ).first()
+        if recording_session:
+            modules = {page.module_id for page in recording_session.pages}
+            recording_summary = {
+                "recording_session_id": recording_session.id,
+                "recording_code": recording_session.recording_code,
+                "application_name": recording_session.application_name,
+                "target_url": recording_session.target_url,
+                "pages_discovered": len(recording_session.pages),
+                "modules_discovered": len(modules),
+                "apis_discovered": len(recording_session.apis),
+            }
+
     scan = ScanJob(
         scan_code=f"SCAN-{uuid.uuid4().hex[:6].upper()}",
         project_name=payload.project_name,
         release_version=payload.release_version,
         module_filter=payload.module_filter,
         environment_id=env.id,
+        recording_session_id=payload.recording_session_id,
         auth_profile_id=auth.id if auth else None,
         scan_mode=payload.scan_mode,
         status="Queued",
@@ -887,6 +1369,7 @@ def launch_scan(
             "categories": payload.security_categories,
             "request_rate_limit": env.rate_limit_rps,
             "max_requests": env.max_requests_per_scan,
+            **recording_summary,
         },
     )
     db.add(scan)

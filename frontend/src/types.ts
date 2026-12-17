@@ -187,6 +187,7 @@ export interface ScanJob {
   release_version: string;
   module_filter: string | null;
   environment_id: number;
+  recording_session_id: number | null;
   scan_mode: string;
   status: string;
   total_checks: number;
@@ -244,4 +245,58 @@ export interface VulnerabilityFinding {
   collection_name: string;
   collection_version_id: string;
   api_name: string;
+}
+
+export interface RecordingSession {
+  id: number;
+  recording_code: string;
+  application_name: string;
+  target_url: string;
+  environment: string;
+  status: string;
+  started_by: string;
+  stopped_by: string | null;
+  started_at: string;
+  stopped_at: string | null;
+  consent_confirmed: boolean;
+  authorized_scope_confirmed: boolean;
+  errors: string[];
+  capture_limitations: string[];
+  environment_id: number | null;
+  collection_import_id: number | null;
+  pages_count: number;
+  apis_count: number;
+}
+
+export interface RecordedPage {
+  id: number;
+  page_code: string;
+  session_id: number;
+  page_name: string;
+  module_id: string;
+  module_name: string;
+  url: string;
+  title: string;
+  navigation_event: string;
+  discovered_at: string;
+}
+
+export interface RecordedApi {
+  id: number;
+  api_code: string;
+  session_id: number;
+  endpoint_id: number | null;
+  api_name: string;
+  endpoint: string;
+  method: string;
+  request_headers: Record<string, unknown>;
+  query_params: unknown[];
+  request_payload: Record<string, unknown>;
+  response_status: number | null;
+  response_headers: Record<string, unknown>;
+  response_schema: Record<string, unknown>;
+  authentication: string;
+  source_page: string;
+  timestamp: string;
+  page_ids: number[];
 }

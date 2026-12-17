@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     zap_base_url: str | None = "http://127.0.0.1:8081"
     zap_api_key: str | None = None
     default_scan_timeout: float = 10.0
+    recording_capture_base_url: str = "http://127.0.0.1:8082"
     cors_origins: list[str] = [
         "http://localhost:8082",
         "http://127.0.0.1:8082",

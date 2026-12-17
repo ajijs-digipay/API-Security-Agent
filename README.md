@@ -27,26 +27,36 @@ npm run build
 cd ..
 ```
 
-### 2. Start the DigiPay API Security Agent Portal (port 8082)
+### 2. Install Backend Dependencies and Browser Runtime (one-time)
+
+```powershell
+backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+backend\.venv\Scripts\python.exe -m playwright install chromium
+```
+
+Web Application Recording uses a controlled Playwright browser. On Windows, Microsoft Edge
+is used when available; the Chromium runtime is the fallback.
+
+### 3. Start the DigiPay API Security Agent Portal (port 8082)
 
 ```powershell
 cd frontend
 npm run build
 cd ..
-backend\.venv\Scripts\uvicorn.exe app.main:app --app-dir backend --reload --port 8082
+backend\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --reload --port 8082
 ```
 
 The frontend must be rebuilt after React/TypeScript/CSS changes. Uvicorn serves `frontend/dist`; stopping and restarting it reloads backend changes. For an existing uvicorn process, stop it first, then run the command above again. If the browser shows an old bundle, use a hard refresh or clear the site cache.
 
 Open **`http://127.0.0.1:8082`** in your browser, click **Load DigiPay Sample**, generate AI test cases, and run an approved scan.
 
-### 3. Start the Controlled Mock QA Target (port 8010, optional for local testing)
+### 4. Start the Controlled Mock QA Target (port 8010, optional for local testing)
 
 ```powershell
-backend\.venv\Scripts\uvicorn.exe mock_target.main:app --port 8010
+backend\.venv\Scripts\python.exe -m uvicorn mock_target.main:app --port 8010
 ```
 
-### 4. Optional Frontend Dev Server (hot reload on port 5173)
+### 5. Optional Frontend Dev Server (hot reload on port 5173)
 
 ```powershell
 cd frontend
@@ -67,5 +77,10 @@ npm run dev
 ## Running Tests
 
 ```powershell
-backend\.venv\Scripts\pytest.exe -v
+backend\.venv\Scripts\python.exe -m pytest -v
 ```
+
+If Windows Application Control blocks the virtual-environment `.exe` launchers, use the
+`python.exe -m ...` form shown above. The virtual environment's SQLAlchemy package must
+also be installed without compiled C extensions (`DISABLE_SQLALCHEMY_CEXT=1`) to avoid
+DLL policy blocking.

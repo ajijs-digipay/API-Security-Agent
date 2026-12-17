@@ -9,3 +9,4 @@ openpyxl>=3.1.5
 cryptography>=44.0.0
 python-multipart>=0.0.18
 pytest>=8.3.0
+playwright>=1.55.0

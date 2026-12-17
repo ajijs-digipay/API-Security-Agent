@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT_DIR / "backend"))
 sys.path.insert(0, str(ROOT_DIR))
 
 from app.database import Base, engine
-from app.main import app, _seed_defaults
+from app.main import app, _seed_defaults, browser_recording_manager
 from app.security_utils import decrypt_secret, encrypt_secret, mask_dict
 from mock_target.main import SECURITY_FLAGS, app as mock_app
 
@@ -63,6 +63,85 @@ def test_secret_encryption_and_masking():
     masked = mask_dict({"Authorization": f"Bearer {raw_secret}", "nested": {"pan_number": "ABCDE1234F"}})
     assert raw_secret not in json.dumps(masked)
     assert "ABCDE1234F" not in json.dumps(masked)
+
+
+@pytest.mark.parametrize("environment", ["UAT", "PROD"])
+def test_web_application_recording_capture_and_history(environment, monkeypatch):
+    monkeypatch.setattr(browser_recording_manager, "start", lambda *args, **kwargs: None)
+    client = TestClient(app)
+    qa_headers = {"X-Digipay-User": "qa-lead-test", "X-Digipay-Role": "QA Lead"}
+    started = client.post(
+        "/api/recording-sessions",
+        json={
+            "application_url": "https://example.com/login",
+            "application_name": "Example Portal",
+            "environment": environment,
+            "consent_confirmed": True,
+            "authorized_scope_confirmed": True,
+        },
+        headers=qa_headers,
+    )
+    assert started.status_code == 200, started.text
+    session = started.json()
+    assert session["status"] == "Recording"
+    assert session["environment"] == environment
+    assert session["recording_code"].startswith("REC-")
+
+    captured = client.post(
+        f"/api/recording-sessions/{session['id']}/capture",
+        json={
+            "pages": [{
+                "page_name": "Login",
+                "module_name": "Authentication",
+                "url": "https://qa.example.test/login",
+                "title": "Login",
+            }],
+            "apis": [{
+                "api_name": "Authenticate",
+                "endpoint": "https://example.com/api/auth/login",
+                "method": "POST",
+                "request_headers": {"Authorization": "Bearer super-secret"},
+                "request_payload": {"password": "super-secret"},
+                "response_status": 200,
+                "source_page": "https://example.com/login",
+            }],
+        },
+        headers=qa_headers,
+    )
+    assert captured.status_code == 200, captured.text
+    assert captured.json()["pages_count"] == 1
+    assert captured.json()["apis_count"] == 1
+
+    pages = client.get(f"/api/recording-sessions/{session['id']}/pages").json()
+    apis = client.get(f"/api/recording-sessions/{session['id']}/apis").json()
+    assert pages[0]["module_name"] == "Authentication"
+    assert apis[0]["endpoint"] == "https://example.com/api/auth/login"
+    assert "super-secret" not in json.dumps(apis[0])
+
+    updated_page = client.patch(
+        f"/api/recording-sessions/{session['id']}/pages/{pages[0]['id']}",
+        json={"module_name": "User Access"},
+        headers=qa_headers,
+    )
+    assert updated_page.status_code == 200, updated_page.text
+    assert updated_page.json()["module_name"] == "User Access"
+
+    stopped = client.post(
+        f"/api/recording-sessions/{session['id']}/stop",
+        headers=qa_headers,
+    )
+    assert stopped.status_code == 200, stopped.text
+    assert stopped.json()["status"] == "Stopped"
+
+    history = client.get("/api/recording-sessions").json()
+    assert any(item["id"] == session["id"] for item in history)
+
+    if environment == "PROD":
+        env = next(
+            item for item in client.get("/api/environments").json()
+            if item["base_url"] == "https://example.com"
+        )
+        assert env["is_production"] is True
 
 
 def test_jenkins_integration_config():
